@@ -2111,7 +2111,9 @@ fun PlayerScreen(
         pauseLifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 val p = exoHolder.player
-                livePaused = p != null && !p.playWhenReady &&
+                // wantsToPlay: a resume gate hold drops playWhenReady only to
+                // fill the buffer; it is not a pause and must not pin the chrome.
+                livePaused = p != null && !exoHolder.wantsToPlay() &&
                     p.playbackState != androidx.media3.common.Player.STATE_IDLE
                 delay(200)
             }
@@ -2848,9 +2850,10 @@ private fun LiveRewindChromeSection(
     // Bottom-left pipeline readout ("ExoPlayer · TS"), from the holder's
     // actual media source (Apple "AVPlayer · Remux TS" parity).
     val pipelineLabel by exoHolder.pipelineLabel.collectAsStateWithLifecycle()
-    val badgeConfig = androidx.compose.ui.platform.LocalConfiguration.current
-    val showTouchFormatBadge = badgeConfig.smallestScreenWidthDp >= 600 ||
-        badgeConfig.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+    // Every touch form factor and orientation (Logan 2026-11-04: the pills
+    // were missing in phone portrait on both platforms). The band gives the
+    // readout its own row above the transport, so portrait has room.
+    val showTouchFormatBadge = true
     var catchupPositionMs by catchupPositionMsState
     var tsPositionWallMs by tsPositionWallMsState
     var tsPaused by tsPausedState
@@ -3069,6 +3072,10 @@ private fun LiveRewindChromeSection(
         // playFile on, leaving subsequent channels permanently
         // stuck.
         onClose = {
+            // Measures the "X did nothing on two taps" report (Nothing Phone
+            // 2026-11-06): no line here on a tap means the tap never reached
+            // the button.
+            android.util.Log.i("AerioChrome", "[CHROME] close tapped")
             PlayerDoubleBack.clear()
             miniPlayerVm.dismiss()
             exoWindowState.hide()

@@ -43,6 +43,7 @@ import com.aeriotv.android.ui.settings.SettingsDetailTopBar
 import com.aeriotv.android.ui.settings.SettingsPickerOption
 import com.aeriotv.android.ui.settings.SettingsPickerRow
 import com.aeriotv.android.ui.settings.SettingsSection
+import com.aeriotv.android.ui.settings.SettingsSelectionRow
 import com.aeriotv.android.ui.settings.SettingsSubPageHost
 import com.aeriotv.android.ui.settings.SettingsToggleRow
 import com.aeriotv.android.ui.settings.SettingsRowContainer
@@ -87,6 +88,7 @@ fun GeneralSettingsScreen(
     val context = androidx.compose.ui.platform.LocalContext.current
     val timeoutSecs by viewModel.networkTimeoutSecs.collectAsStateWithLifecycle(initialValue = 15.0)
     val maxRetries by viewModel.maxRetries.collectAsStateWithLifecycle(initialValue = 3)
+    val friendlyName by viewModel.friendlyDeviceName.collectAsStateWithLifecycle(initialValue = "Living Room TV")
 
     SettingsSubPageHost {
     Column(modifier = Modifier.fillMaxSize()) {
@@ -106,6 +108,29 @@ fun GeneralSettingsScreen(
                     ),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
+                // MARK: Device Friendly Name & Remote API
+                SettingsSection(
+                    header = "Friendly Device Name",
+                    footer = "Identifies this Android TV instance to network remote controllers and REST API automation clients.",
+                ) {
+                    val presets = listOf(
+                        "Living Room TV",
+                        "Bedroom TV",
+                        "Master Bedroom",
+                        "Home Theater",
+                        "Basement Den",
+                        "Kitchen TV",
+                        "Office TV",
+                    )
+                    presets.forEach { preset ->
+                        SettingsSelectionRow(
+                            label = preset,
+                            selected = friendlyName == preset,
+                            onClick = { viewModel.setFriendlyDeviceName(preset) },
+                        )
+                    }
+                }
+
                 // MARK: Startup
                 //
                 // Apple phase 1 parity: Default Tab, the two launch toggles and

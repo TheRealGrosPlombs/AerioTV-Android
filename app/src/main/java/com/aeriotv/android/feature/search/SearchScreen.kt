@@ -38,6 +38,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import com.aeriotv.android.ui.tv.tvFormFieldInput
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -68,13 +69,19 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import com.aeriotv.android.core.data.guideMatchKey
+import com.aeriotv.android.core.data.toInfoTarget
+import com.aeriotv.android.feature.livetv.LiveChannelHitRow
+import com.aeriotv.android.feature.livetv.LiveSearchCopy
+import com.aeriotv.android.feature.livetv.liveProgramSearchSection
+import com.aeriotv.android.feature.livetv.liveSearchSectionHeader
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
  * Global Search screen (parity task #41). Reproduces the iOS SearchView: a
- * search field + four scope chips (All / Movies / TV Shows / EPG) over a mixed
+ * search field + four scope chips (All / Movies / TV Shows / Programs) over a mixed
  * result list. EPG results jump to the guide; movie/series results open detail.
  */
 @Composable
@@ -99,9 +106,32 @@ fun SearchScreen(
      */
     showBackButton: Boolean = true,
     autoFocusField: Boolean = true,
+    /**
+     * TV Live TV search (Logan 2026-11-04, Apple tvOS parity): the loaded
+     * channels and guide map. When set, the All and EPG scopes show the
+     * "Channels" and "Programs" sections (the phone Live TV search) in
+     * place of the capped EPG rows, then the VOD rows.
+     */
+    liveData: (() -> Pair<List<com.aeriotv.android.core.data.M3UChannel>,
+        Map<String, List<com.aeriotv.android.core.data.EPGProgramme>>>)? = null,
     viewModel: SearchViewModel = hiltViewModel(),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val liveMode = liveData != null &&
+        (state.scope == SearchViewModel.Scope.All || state.scope == SearchViewModel.Scope.Epg)
+    val live by androidx.compose.runtime.produceState<LiveSections?>(null, state.query, liveMode) {
+        val q = state.query.trim()
+        if (!liveMode || q.isEmpty() || liveData == null) { value = null; return@produceState }
+        kotlinx.coroutines.delay(com.aeriotv.android.feature.livetv.LIVE_SEARCH_DEBOUNCE_MS)
+        val (channels, epg) = liveData()
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            liveSections(q, channels, epg)
+        }
+    }
+    var liveInfo by remember { mutableStateOf<com.aeriotv.android.core.data.ProgramInfoTarget?>(null) }
+    liveInfo?.let { target ->
+        com.aeriotv.android.feature.livetv.ProgramInfoSheet(target = target, onDismiss = { liveInfo = null })
+    }
     BackHandler { onBack() }
 
     val fieldFocus = remember { FocusRequester() }
@@ -142,6 +172,14 @@ fun SearchScreen(
                 }
                 Spacer(Modifier.width(8.dp))
             }
+            // TV: the keyboard opens on OK only and the IME session starts on
+            // that same press (TvKeyboardOnOkHost + tvFormFieldInput, the gate
+            // every TV form uses). Without it, focusing the field popped the
+            // keyboard with no live session, so the first OK and the next
+            // keystroke went nowhere (2026-11-05: typed "nba", got "qnba").
+            // Phones and tablets: the host is a pass-through.
+            com.aeriotv.android.ui.tv.TvKeyboardOnOkHost {
+            val kbGate = com.aeriotv.android.ui.tv.LocalTvKeyboardGate.current
             OutlinedTextField(
                 value = state.query,
                 onValueChange = viewModel::onQueryChange,
@@ -154,6 +192,12 @@ fun SearchScreen(
                     // the scope chips / results with the remote. Hand focus down
                     // to the content instead.
                     .onPreviewKeyEvent { event ->
+                        if (event.type == KeyEventType.KeyDown &&
+                            (event.key == Key.DirectionDown || event.key == Key.DirectionUp)
+                        ) {
+                            // Leaving the field closes the keyboard gate.
+                            kbGate?.armed = false
+                        }
                         if (event.type == KeyEventType.KeyDown &&
                             event.key == Key.DirectionDown
                         ) {
@@ -173,12 +217,14 @@ fun SearchScreen(
                         } else {
                             false
                         }
-                    },
+                    }
+                    .tvFormFieldInput(),
                 singleLine = true,
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 placeholder = { Text("Search movies, shows, programs…") },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             )
+            }
         }
 
         Spacer(Modifier.height(12.dp))
@@ -200,8 +246,40 @@ fun SearchScreen(
         when {
             state.query.isBlank() -> CenterMessage(
                 icon = Icons.Filled.Search,
-                title = "Search for movies, shows, or EPG programs",
+                title = "Search for movies, shows, or programs",
             )
+            liveMode -> {
+                val sections = live
+                if (sections == null) Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) { CircularProgressIndicator(color = MaterialTheme.colorScheme.primary) }
+                else LiveSectionsList(
+                    sections = sections,
+                    vodResults = state.results.filter { it !is SearchViewModel.Result.Epg },
+                    firstRowModifier = Modifier.upTo(chipFocus),
+                    onChannel = { ch ->
+                        android.util.Log.i("AerioSearch", "[SEARCH] channel hit: play channel")
+                        onPlayChannel?.invoke(ch.id)
+                    },
+                    onProgram = { hit ->
+                        if (hit.isAiring(System.currentTimeMillis()) && onPlayChannel != null) {
+                            android.util.Log.i("AerioSearch", "[SEARCH] program hit: play channel")
+                            onPlayChannel(hit.channel.id)
+                        } else {
+                            android.util.Log.i("AerioSearch", "[SEARCH] program hit: program info")
+                            liveInfo = hit.programme.toInfoTarget(hit.channel.name, hit.channel.dispatcharrChannelId)
+                        }
+                    },
+                    onVod = { result ->
+                        when (result) {
+                            is SearchViewModel.Result.Movie -> onMovieClick(result.movie.uuid)
+                            is SearchViewModel.Result.Series -> onSeriesClick(result.series.id)
+                            else -> Unit
+                        }
+                    },
+                )
+            }
             state.isSearching && state.results.isEmpty() -> Box(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
@@ -380,14 +458,38 @@ private fun ResultRow(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = subtitle,
+            val subtitleColor = if (result is SearchViewModel.Result.Epg && result.isLive) {
+                MaterialTheme.colorScheme.textAccent
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            }
+            if (display.radio) {
+                // Radio channel (Logan 2026-11-05, Apple parity): the glyph
+                // sits right after the channel name, before the time range.
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = subtitleColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    com.aeriotv.android.feature.channels.RadioChannelGlyph(
+                        fontSize = MaterialTheme.typography.bodySmall.fontSize,
+                    )
+                    if (display.subtitleTail != null) Text(
+                        text = SUBTITLE_SEP + display.subtitleTail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = subtitleColor,
+                        maxLines = 1,
+                    )
+                }
+            } else Text(
+                text = listOfNotNull(subtitle, display.subtitleTail).joinToString(SUBTITLE_SEP),
                 style = MaterialTheme.typography.bodySmall,
-                color = if (result is SearchViewModel.Result.Epg && result.isLive) {
-                    MaterialTheme.colorScheme.textAccent
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
+                color = subtitleColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -418,7 +520,13 @@ private data class ResultDisplay(
     val programArt: Boolean = false,
     /** Channel logo shown when the program art is missing or fails to load. */
     val fallbackPoster: String? = null,
+    /** EPG rows: the channel is flagged radio, so the radio glyph follows the
+     *  channel name (the end of [subtitle]) and [subtitleTail] comes after. */
+    val radio: Boolean = false,
+    val subtitleTail: String? = null,
 )
+
+private const val SUBTITLE_SEP = "  ·  "
 
 private fun resultDisplay(result: SearchViewModel.Result): ResultDisplay = when (result) {
     is SearchViewModel.Result.Movie -> ResultDisplay(
@@ -459,8 +567,9 @@ private fun resultDisplay(result: SearchViewModel.Result): ResultDisplay = when 
             subtitle = listOfNotNull(
                 "LIVE".takeIf { result.isLive },
                 result.channelName,
-                range,
-            ).joinToString("  ·  "),
+            ).joinToString(SUBTITLE_SEP),
+            subtitleTail = range,
+            radio = result.channelIsRadio,
             poster = programArt ?: result.channelLogo,
             programArt = programArt != null,
             fallbackPoster = result.channelLogo,
@@ -509,4 +618,77 @@ private fun timeFmt() = com.aeriotv.android.core.ui.ClockFormat.short()
 private fun Modifier.upTo(target: FocusRequester): Modifier = onPreviewKeyEvent { e ->
     e.type == KeyEventType.KeyDown && e.key == Key.DirectionUp &&
         runCatching { target.requestFocus() }.isSuccess
+}
+
+/** Channels and Programs for the TV Live TV search sections. */
+private class LiveSections(
+    val channels: List<com.aeriotv.android.core.data.M3UChannel>,
+    val matchLines: Map<String, String>,
+    val hits: com.aeriotv.android.feature.livetv.LiveProgramHits,
+)
+
+/** Same rules as the phone Live TV search: channels by name or number,
+ *  then the whole-guide Programs scan. */
+private fun liveSections(
+    q: String,
+    channels: List<com.aeriotv.android.core.data.M3UChannel>,
+    epg: Map<String, List<com.aeriotv.android.core.data.EPGProgramme>>,
+): LiveSections {
+    val now = System.currentTimeMillis()
+    val index = com.aeriotv.android.feature.livetv.LiveProgramIndex.of(epg)
+    // Channels match on name or number only (Logan 2026-11-05); program
+    // titles show under Programs.
+    val byName = channels.filter { com.aeriotv.android.feature.livetv.LiveSearchMatcher.channelMatches(it, q) }
+    return LiveSections(
+        channels = byName,
+        matchLines = emptyMap(),
+        hits = index.programHits(q, now, channels),
+    )
+}
+
+@Composable
+private fun LiveSectionsList(
+    sections: LiveSections,
+    vodResults: List<SearchViewModel.Result>,
+    firstRowModifier: Modifier,
+    onChannel: (com.aeriotv.android.core.data.M3UChannel) -> Unit,
+    onProgram: (com.aeriotv.android.feature.livetv.LiveProgramHit) -> Unit,
+    onVod: (SearchViewModel.Result) -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(vertical = 8.dp, horizontal = 0.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (sections.channels.isNotEmpty()) {
+            liveSearchSectionHeader(LiveSearchCopy.CHANNELS_HEADER, "live.channels.header")
+            items(sections.channels.size, key = { "ch-" + sections.channels[it].url }) { i ->
+                val ch = sections.channels[i]
+                LiveChannelHitRow(
+                    channel = ch,
+                    matchLine = sections.matchLines[ch.url],
+                    isTv = true,
+                    modifier = if (i == 0) firstRowModifier else Modifier,
+                    onClick = { onChannel(ch) },
+                )
+            }
+        }
+        liveProgramSearchSection(
+            hits = sections.hits.hits,
+            truncated = sections.hits.truncated,
+            pending = false,
+            isTv = true,
+            firstRowModifier = if (sections.channels.isEmpty()) firstRowModifier else Modifier,
+            onTap = onProgram,
+        )
+        vodResults.forEachIndexed { index, result ->
+            item(key = result.key) {
+                ResultRow(
+                    result = result,
+                    traceName = "search:row$index",
+                    onClick = { onVod(result) },
+                )
+            }
+        }
+    }
 }

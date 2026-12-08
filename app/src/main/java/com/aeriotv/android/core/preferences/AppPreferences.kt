@@ -302,6 +302,17 @@ class AppPreferences @Inject constructor(
     }
 
     /**
+     * Friendly device name (e.g. "Living Room TV", "Bedroom TV") for LAN remote
+     * control discovery and control apps.
+     */
+    val friendlyDeviceName: Flow<String> = store.data.map {
+        it[KEY_FRIENDLY_DEVICE_NAME]?.takeIf { s -> s.isNotBlank() } ?: "Living Room TV"
+    }
+    suspend fun setFriendlyDeviceName(name: String) {
+        store.edit { it[KEY_FRIENDLY_DEVICE_NAME] = name.trim() }
+    }
+
+    /**
      * Settings > Appearance > "Rounded corners in List view". Channel logos
      * and program artwork on the LIST and card surfaces are rounded to match
      * the corner radius of the card they sit in; off makes them square.
@@ -406,6 +417,16 @@ class AppPreferences @Inject constructor(
     val videoScaleMode: Flow<String> = scopedData.map { it[KEY_VIDEO_SCALE_MODE] ?: "fit" }
     suspend fun setVideoScaleMode(value: String) {
         store.edit { it[KEY_VIDEO_SCALE_MODE] = value }
+    }
+
+    /** Custom theme base color ("RRGGBB"); Apple customThemeHex. */
+    val customThemeHex: Flow<String> = scopedData.map {
+        com.aeriotv.android.ui.theme.CustomThemePalette.clean(it[KEY_CUSTOM_THEME_HEX.s()])
+            ?: com.aeriotv.android.ui.theme.CustomThemePalette.DEFAULT_HEX
+    }
+    suspend fun setCustomThemeHex(value: String) {
+        val clean = com.aeriotv.android.ui.theme.CustomThemePalette.clean(value) ?: return
+        store.edit { it[KEY_CUSTOM_THEME_HEX.s()] = clean }
     }
 
     val customAccentHex: Flow<String> = scopedData.map { it[KEY_CUSTOM_ACCENT_HEX.s()] ?: "" }
@@ -1820,6 +1841,7 @@ class AppPreferences @Inject constructor(
         val b = SKind.B; val i = SKind.I; val d = SKind.D; val s = SKind.S
         listOf(
             r("selectedTheme", KEY_SELECTED_THEME, s),
+            r("customThemeHex", KEY_CUSTOM_THEME_HEX, s),
             r("appearanceMode", KEY_APPEARANCE_MODE, s),
             r("trueBlack", KEY_APPEARANCE_TRUE_BLACK, b, drive = "appearanceTrueBlack"),
             r("useCustomAccent", KEY_USE_CUSTOM_ACCENT, b),
@@ -1935,7 +1957,7 @@ class AppPreferences @Inject constructor(
         SKind.S -> v.content.let { c ->
             when {
                 name == "hiddenEpgBadges" -> c.split(',').map { it.trim() }.filter { it.isNotEmpty() }.joinToString("\n").ifEmpty { null }
-                name == "customAccentHex" || name.startsWith(DsyncSettingsValidator.COLOR_PREFIX) ->
+                name == "customAccentHex" || name == "customThemeHex" || name.startsWith(DsyncSettingsValidator.COLOR_PREFIX) ->
                     c.removePrefix("#").uppercase().ifEmpty { null }
                 else -> c
             }
@@ -2423,6 +2445,13 @@ class AppPreferences @Inject constructor(
         store.edit { it[k] = value }
     }
 
+    // Dispatcharr Sync upgrade offer (DsyncUpgradeOffer): device-local, never
+    // profile scoped, never synced. The versionCode last evaluated and Not Now.
+    suspend fun dsyncUpgradeEvaluatedVersionOnce(): Int = store.data.first()[KEY_DSYNC_UPGRADE_EVALUATED_VC] ?: 0
+    suspend fun setDsyncUpgradeEvaluatedVersion(value: Int) { store.edit { it[KEY_DSYNC_UPGRADE_EVALUATED_VC] = value } }
+    suspend fun dsyncUpgradeDeclinedOnce(): Boolean = store.data.first()[KEY_DSYNC_UPGRADE_DECLINED] ?: false
+    suspend fun setDsyncUpgradeDeclined() { store.edit { it[KEY_DSYNC_UPGRADE_DECLINED] = true } }
+
     // ── In-app updater (github flavor) ───────────────────────────────────
     // Device-local bookkeeping for the GitHub-releases self-updater. NONE of
     // these belong in snapshotSyncablePreferences (per-device state).
@@ -2898,6 +2927,7 @@ class AppPreferences @Inject constructor(
             return stringPreferencesKey("feed_validators_" + d.joinToString("") { "%02x".format(it) })
         }
         val KEY_SELECTED_THEME = stringPreferencesKey("selected_theme")
+        val KEY_FRIENDLY_DEVICE_NAME = stringPreferencesKey("device_friendly_name")
         val KEY_APPEARANCE_MODE = stringPreferencesKey("appearance_mode")
         val KEY_USE_CUSTOM_ACCENT = booleanPreferencesKey("use_custom_accent")
         val KEY_SHOW_CHANNEL_LOGOS = booleanPreferencesKey("ui_show_channel_logos")
@@ -2917,6 +2947,7 @@ class AppPreferences @Inject constructor(
         val KEY_SHOW_EPG_BADGES_MOBILE = booleanPreferencesKey("ui_show_epg_badges_mobile")
         val KEY_VIDEO_SCALE_MODE = stringPreferencesKey("video_scale_mode")
         val KEY_CUSTOM_ACCENT_HEX = stringPreferencesKey("custom_accent_hex")
+        val KEY_CUSTOM_THEME_HEX = stringPreferencesKey("custom_theme_hex")
         val KEY_DEFAULT_LIVE_TV_VIEW = stringPreferencesKey("default_live_tv_view")
         val KEY_LIVE_TV_LAYOUT = stringPreferencesKey("live_tv_layout")
         val KEY_SKIP_LOADING_SCREEN = booleanPreferencesKey("app_behaviors_skip_loading_screen")
@@ -2977,6 +3008,8 @@ class AppPreferences @Inject constructor(
         val KEY_SYNC_INITIAL_PULL_DONE = booleanPreferencesKey("sync_initial_pull_done")
         // In-app updater (github flavor); device-local, never synced.
         val KEY_UPDATE_LAST_CHECK_AT = longPreferencesKey("update_last_check_at")
+        val KEY_DSYNC_UPGRADE_EVALUATED_VC = intPreferencesKey("dsync_upgrade_offer_evaluated_vc")
+        val KEY_DSYNC_UPGRADE_DECLINED = booleanPreferencesKey("dsync_upgrade_offer_declined")
         val KEY_UPDATE_SKIPPED_VERSION = stringPreferencesKey("update_skipped_version")
         val KEY_UPDATE_PENDING = stringPreferencesKey("update_pending")
         val KEY_UPDATE_COMPLETED_VERSION = stringPreferencesKey("update_completed_version")
@@ -3077,6 +3110,7 @@ class AppPreferences @Inject constructor(
         /** Settings that are profile scoped (".s()") and carried by Dispatcharr Sync and Drive. */
         val PROFILE_SETTING_KEYS: List<Preferences.Key<*>> by lazy { listOf(
             KEY_SELECTED_THEME,
+            KEY_CUSTOM_THEME_HEX,
             KEY_APPEARANCE_MODE,
             KEY_APPEARANCE_TRUE_BLACK,
             KEY_USE_CUSTOM_ACCENT,

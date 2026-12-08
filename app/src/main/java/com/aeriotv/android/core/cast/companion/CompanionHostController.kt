@@ -23,8 +23,16 @@ import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.routing.routing
+import io.ktor.server.routing.get
+import io.ktor.server.routing.post
+import io.ktor.server.response.respondText
+import io.ktor.server.request.receiveText
+import io.ktor.http.ContentType
+import io.ktor.http.HttpStatusCode
 import io.ktor.server.websocket.WebSockets
 import io.ktor.server.websocket.webSocket
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import io.ktor.websocket.DefaultWebSocketSession
 import io.ktor.websocket.Frame
 import io.ktor.websocket.close
@@ -390,6 +398,132 @@ class CompanionHostController @Inject constructor(
                     }
                     serveConnection()
                 }
+
+                // REST API: GET /api/devices - Discover instances by friendly name
+                get("/api/devices") {
+                    val currentName = deviceName()
+                    val id = deviceId()
+                    val nowPlaying = nowPlayingTitle()
+                    val isPlaying = withContext(Dispatchers.Main.immediate) {
+                        controlPlayer()?.isPlaying == true
+                    }
+                    val json = JSONObject().apply {
+                        put("success", true)
+                        put("count", 1)
+                        put("devices", org.json.JSONArray().apply {
+                            put(JSONObject().apply {
+                                put("id", id)
+                                put("friendlyName", currentName)
+                                put("model", Build.MODEL ?: "Android TV")
+                                put("status", if (isPlaying) "streaming" else "idle")
+                                put("currentChannel", nowPlaying)
+                                put("port", boundPort)
+                            })
+                        })
+                    }
+                    call.respondText(json.toString(), ContentType.Application.Json)
+                }
+
+                // REST API: GET /api/device - Get this instance info
+                get("/api/device") {
+                    val currentName = deviceName()
+                    val id = deviceId()
+                    val nowPlaying = nowPlayingTitle()
+                    val isPlaying = withContext(Dispatchers.Main.immediate) {
+                        controlPlayer()?.isPlaying == true
+                    }
+                    val json = JSONObject().apply {
+                        put("success", true)
+                        put("id", id)
+                        put("friendlyName", currentName)
+                        put("model", Build.MODEL ?: "Android TV")
+                        put("status", if (isPlaying) "streaming" else "idle")
+                        put("currentChannel", nowPlaying)
+                        put("port", boundPort)
+                    }
+                    call.respondText(json.toString(), ContentType.Application.Json)
+                }
+
+                // REST API: POST /api/device/name - Assign friendly device name
+                post("/api/device/name") {
+                    val body = call.receiveText()
+                    val req = runCatching { JSONObject(body) }.getOrNull()
+                    val newName = req?.optString("name")?.trim().orEmpty()
+                    if (newName.isNotBlank()) {
+                        appPrefs.setFriendlyDeviceName(newName)
+                        ioScope.launch {
+                            registerNsd(boundPort)
+                        }
+                        call.respondText(
+                            JSONObject().apply {
+                                put("success", true)
+                                put("friendlyName", newName)
+                                put("message", "Friendly device name updated to $newName")
+                            }.toString(),
+                            ContentType.Application.Json
+                        )
+                    } else {
+                        call.respondText(
+                            JSONObject().put("success", false).put("error", "name is required").toString(),
+                            ContentType.Application.Json,
+                            HttpStatusCode.BadRequest
+                        )
+                    }
+                }
+
+                // REST API: POST /api/control/channel - Choose which channel to stream
+                post("/api/control/channel") {
+                    val body = call.receiveText()
+                    val req = runCatching { JSONObject(body) }.getOrNull()
+                    val channelId = req?.optString("channelId").orEmpty().ifBlank {
+                        req?.optString("channelNumber").orEmpty()
+                    }.ifBlank {
+                        req?.optString("id").orEmpty()
+                    }
+                    if (channelId.isNotBlank()) {
+                        val success = withContext(Dispatchers.Main.immediate) {
+                            castReceiver.requestOpenChannel(channelId)
+                        }
+                        call.respondText(
+                            JSONObject().apply {
+                                put("success", success)
+                                put("channelId", channelId)
+                                put("message", if (success) "Channel $channelId opened" else "Failed to open channel $channelId")
+                            }.toString(),
+                            ContentType.Application.Json
+                        )
+                    } else {
+                        call.respondText(
+                            JSONObject().put("success", false).put("error", "channelId or channelNumber required").toString(),
+                            ContentType.Application.Json,
+                            HttpStatusCode.BadRequest
+                        )
+                    }
+                }
+
+                // REST API: POST /api/control/playback - Control playback & volume
+                post("/api/control/playback") {
+                    val body = call.receiveText()
+                    val req = runCatching { JSONObject(body) }.getOrNull()
+                    val action = req?.optString("action")?.lowercase().orEmpty()
+                    withContext(Dispatchers.Main.immediate) {
+                        when (action) {
+                            "play" -> controlPlayer()?.play()
+                            "pause" -> controlPlayer()?.pause()
+                            "toggle" -> controlPlayer()?.let { if (it.isPlaying) it.pause() else it.play() }
+                            "volume" -> {
+                                val vol = req?.optDouble("volume", -1.0) ?: -1.0
+                                if (vol in 0.0..100.0) {
+                                    controlPlayer()?.volume = (vol / 100.0).toFloat()
+                                }
+                            }
+                        }
+                    }
+                    call.respondText(
+                        JSONObject().put("success", true).put("action", action).toString(),
+                        ContentType.Application.Json
+                    )
+                }
             }
         }
         server = srv
@@ -712,9 +846,15 @@ class CompanionHostController @Inject constructor(
     private fun nowPlayingTitle(): String =
         runCatching { castReceiver.castChannelRequest.value }.getOrNull().orEmpty()
 
-    private fun deviceName(): String =
-        runCatching { Settings.Global.getString(context.contentResolver, "device_name") }
-            .getOrNull()?.takeIf { it.isNotBlank() } ?: Build.MODEL ?: "Android TV"
+    private fun deviceName(): String {
+        val configured = runBlocking {
+            runCatching { appPrefs.friendlyDeviceName.first() }.getOrNull()
+        }?.takeIf { it.isNotBlank() }
+        if (configured != null) return configured
+
+        return runCatching { Settings.Global.getString(context.contentResolver, "device_name") }
+            .getOrNull()?.takeIf { it.isNotBlank() } ?: Build.MODEL ?: "Living Room TV"
+    }
 
     private fun deviceId(): String {
         prefs.getString(KEY_DEVICE_ID, null)?.let { return it }

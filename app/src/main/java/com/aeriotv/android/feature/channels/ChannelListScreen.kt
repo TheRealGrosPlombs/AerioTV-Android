@@ -56,6 +56,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.SwapVert
@@ -101,6 +102,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
@@ -145,6 +147,9 @@ import com.aeriotv.android.feature.livetv.EmptyGroupNotice
 import com.aeriotv.android.feature.livetv.LiveTVViewMode
 import com.aeriotv.android.feature.livetv.ManageGroupsSheet
 import com.aeriotv.android.feature.livetv.ProgramInfoSheet
+import com.aeriotv.android.feature.livetv.LiveSearchCopy
+import com.aeriotv.android.feature.livetv.liveProgramSearchSection
+import com.aeriotv.android.feature.livetv.liveSearchSectionHeader
 import com.aeriotv.android.feature.livetv.RecordProgramSheet
 import com.aeriotv.android.feature.multiview.rememberMultiviewStoreHandle
 import com.aeriotv.android.feature.playlist.PlaylistViewModel
@@ -235,8 +240,11 @@ fun ChannelListScreen(
     // Search is a reveal-on-tap button (parity with Guide view), not an
     // always-on field, so the channel list gets full height until the user
     // opts into searching. Closing it clears the query.
-    var searchActive by remember { mutableStateOf(false) }
-    com.aeriotv.android.ui.search.CloseSearchOnLeave(searchActive) {
+    // Saveable so the search survives the player route covering the tab
+    // (Logan 2026-11-05): back from a channel opened from a result lands on
+    // the same query and results.
+    var searchActive by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    com.aeriotv.android.ui.search.CloseSearchOnLeave(searchActive, keepOnPlayer = true) {
         searchActive = false
         viewModel.onSearchQueryChange("")
     }
@@ -342,7 +350,6 @@ fun ChannelListScreen(
         ),
         state.channels, state.selectedGroup, state.searchQuery, state.sortMode,
         allGroupsRaw, groupSortMode, effectiveHidden, favoriteIds, collections, recentChannelIds,
-        searchEpg,
     ) {
         // Per-keystroke search with a short debounce: a newer keystroke
         // restarts this producer and cancels the pending pass.
@@ -351,11 +358,27 @@ fun ChannelListScreen(
             com.aeriotv.android.feature.livetv.computeLiveSearch(
                 state.channels, state.selectedGroup, state.searchQuery, state.sortMode,
                 allGroupsRaw, groupSortMode, effectiveHidden, favoriteIds, collections, recentChannelIds,
-                searchEpg,
             )
         }
     }
     val filtered = liveSearch.channels
+    // Live TV search "Programs" section (Logan 2026-11-04, Apple parity):
+    // title matches across the whole loaded guide for every channel in the
+    // playlist, now forward. Debounced and scanned off the main thread; the
+    // channel results above stay on their own pass.
+    val programHits by androidx.compose.runtime.produceState<com.aeriotv.android.feature.livetv.LiveProgramHits?>(
+        initialValue = null, state.channels, state.searchQuery, searchEpg,
+    ) {
+        val q = state.searchQuery.trim()
+        if (q.isEmpty() || searchEpg == null) { value = null; return@produceState }
+        value = null
+        kotlinx.coroutines.delay(com.aeriotv.android.feature.livetv.LIVE_SEARCH_DEBOUNCE_MS)
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            com.aeriotv.android.feature.livetv.LiveProgramIndex.of(searchEpg)
+                .programHits(q, System.currentTimeMillis(), state.channels)
+        }
+    }
+    val programSearchActive = searchEpg != null && state.searchQuery.isNotBlank()
 
     // #45: the Add-to-Collection picker + chained New Collection name dialog,
     // opened from a channel row's long-press menu. Dialogs render in their own
@@ -757,7 +780,8 @@ fun ChannelListScreen(
                 // gets a notice with a way out rather than a blank list. The
                 // pill row stays on screen here, so this is comfort rather
                 // than rescue; the guide is where it is load-bearing.
-                if (filtered.isEmpty()) {
+                val hitsShown = programHits?.hits?.isNotEmpty() == true
+                if (filtered.isEmpty() && !(programSearchActive && (hitsShown || programHits == null))) {
                     item(key = "list.emptyGroup") {
                         EmptyGroupNotice(
                             isSearching = state.searchQuery.isNotBlank(),
@@ -771,6 +795,9 @@ fun ChannelListScreen(
                 // the same tvg-id to multiple distinct channels, so id is not
                 // unique. Compose LazyColumn hard-crashes on a duplicate key. url
                 // is unique per stream (GH #31 follow-up crash fix).
+                if (programSearchActive && filtered.isNotEmpty()) {
+                    liveSearchSectionHeader(LiveSearchCopy.CHANNELS_HEADER, "live.channels.header")
+                }
                 items(items = filtered, key = { it.url }) { channel ->
                     val programmes = state.epgByChannel[channel.guideMatchKey].orEmpty()
                     val nowProgramme = programmes.nowPlaying()
@@ -804,6 +831,25 @@ fun ChannelListScreen(
                             { prog -> onCatchupResolve(channel, prog) }
                         } else {
                             null
+                        },
+                    )
+                }
+                if (programSearchActive && !(filtered.isEmpty() && programHits?.hits?.isEmpty() == true)) {
+                    liveProgramSearchSection(
+                        hits = programHits?.hits.orEmpty(),
+                        truncated = programHits?.truncated == true,
+                        pending = programHits == null,
+                        isTv = isTv,
+                        onTap = { hit ->
+                            if (hit.isAiring(System.currentTimeMillis())) {
+                                android.util.Log.i("AerioSearch", "[SEARCH] program hit: play channel")
+                                onChannelClick(hit.channel)
+                            } else {
+                                android.util.Log.i("AerioSearch", "[SEARCH] program hit: program info")
+                                programInfoTarget = hit.programme.toInfoTarget(
+                                    hit.channel.name, hit.channel.dispatcharrChannelId,
+                                )
+                            }
                         },
                     )
                 }
@@ -1238,6 +1284,22 @@ internal fun ChannelRow(
             ),
     ) {
         Box {
+            // TV: the radio mark is PARKED top trailing at a fixed inset, like
+            // the guide band's slot, so its x never depends on the channel
+            // name's length (Logan 2026-11-06, Apple 88ae566). Same size and
+            // accent as the row's catch-up clock.
+            if (isTv && channel.isRadio) {
+                Icon(
+                    imageVector = Icons.Filled.Radio,
+                    contentDescription = "Radio",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 10.dp, end = 12.dp)
+                        .size(13.dp)
+                        .zIndex(1f),
+                )
+            }
             // IntrinsicSize.Min makes the row measure to the (unchanged) info
             // column, so the row height is still driven by the text column and
             // is identical to before. The leading logo/number column then
@@ -1339,6 +1401,18 @@ internal fun ChannelRow(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false),
                             )
+                            // Radio channel marker (Logan 2026-11-05, Apple
+                            // parity): the "radio" glyph right after the
+                            // name, name-sized, secondary tint, so the pick
+                            // that opens Radio Mode reads as a radio channel.
+                            // Phone / tablet only; TV parks it top trailing
+                            // in a fixed slot (see the Box overlay below).
+                            if (channel.isRadio && !isTv) {
+                                Spacer(Modifier.width(if (isTv) 6.dp else 4.dp))
+                                RadioChannelGlyph(
+                                    fontSize = MaterialTheme.typography.bodyLarge.fontSize,
+                                )
+                            }
                         }
                         // Favorite star beside the name, like the guide's
                         // channel column (Logan 2026-09-05, Apple
@@ -1361,7 +1435,7 @@ internal fun ChannelRow(
                             Icon(
                                 imageVector = Icons.Filled.History,
                                 contentDescription = "Catch-up available",
-                                tint = MaterialTheme.colorScheme.tertiary,
+                                tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(13.dp),
                             )
                         }
@@ -2088,6 +2162,27 @@ private fun formatTimeRange(programme: EPGProgramme): String {
  * never drift from the card's (Logan 2026-09-16).
  */
 internal val CHANNEL_ROW_CORNER = 12.dp
+
+/**
+ * Radio channel marker (Logan 2026-11-05, Apple parity with SF Symbol
+ * "radio"): sits right after the channel name in the same row, as tall as the
+ * name's font size, secondary tint. Hidden by the caller when the channel is
+ * not flagged radio ([com.aeriotv.android.core.data.M3UChannel.isRadio]).
+ */
+@Composable
+internal fun RadioChannelGlyph(
+    fontSize: androidx.compose.ui.unit.TextUnit,
+    modifier: Modifier = Modifier,
+    tint: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+) {
+    val size = with(LocalDensity.current) { fontSize.toDp() }
+    Icon(
+        imageVector = Icons.Filled.Radio,
+        contentDescription = "Radio",
+        tint = tint,
+        modifier = modifier.size(size),
+    )
+}
 
 /**
  * Leading column width whenever a logo is shown and the row is not in the

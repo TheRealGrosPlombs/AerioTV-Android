@@ -3,6 +3,7 @@ package com.aeriotv.android.ui.settings
 import androidx.compose.ui.graphics.graphicsLayer
 import com.aeriotv.android.ui.scale.subtext
 import com.aeriotv.android.ui.theme.textAccent
+import com.aeriotv.android.ui.theme.textThemeTint
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -184,7 +185,7 @@ fun SettingsSectionHeader(
     Text(
         text = text.uppercase(),
         style = settingsEyebrowStyle().copy(letterSpacing = 0.9.sp),
-        color = color ?: MaterialTheme.colorScheme.textAccent,
+        color = color ?: MaterialTheme.colorScheme.textThemeTint,
         fontWeight = FontWeight.SemiBold,
         modifier = modifier.padding(start = 16.dp, end = 16.dp, bottom = 6.dp),
     )
@@ -819,12 +820,16 @@ fun Modifier.dpadFocusRing(
     // primary Button, a selected pill). An accent ring on an accent fill is
     // invisible, so focus then draws a white ring plus a slight scale.
     onFilled: Boolean = false,
+    ringWidth: androidx.compose.ui.unit.Dp = SettingsFocusRingWidth,
+    // False keeps a focused filled control at its resting size (tvOS
+    // TVNoHighlightButtonStyle without scalesOnFocus): only the ring changes.
+    scaleOnFocus: Boolean = true,
 ): Modifier {
     var focused by remember { mutableStateOf(false) }
     return this
         .onFocusChanged { focused = it.isFocused }
         .then(
-            if (onFilled && focused) {
+            if (onFilled && focused && scaleOnFocus) {
                 Modifier.graphicsLayer { scaleX = 1.04f; scaleY = 1.04f }
             } else {
                 Modifier
@@ -842,7 +847,7 @@ fun Modifier.dpadFocusRing(
             },
         )
         .border(
-            width = SettingsFocusRingWidth,
+            width = ringWidth,
             color = if (!focused) androidx.compose.ui.graphics.Color.Transparent
             else if (onFilled) androidx.compose.ui.graphics.Color.White
             else MaterialTheme.colorScheme.primary,
@@ -863,11 +868,14 @@ fun SettingsDialogTextButton(
     onClick: () -> Unit,
     enabled: Boolean = true,
     destructive: Boolean = false,
+    modifier: Modifier = Modifier,
+    /** Primary action of the dialog: bold label. */
+    emphasized: Boolean = false,
 ) {
     val accent = if (destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
     var focused by remember { mutableStateOf(false) }
     Box(
-        modifier = Modifier
+        modifier = modifier
             .heightIn(min = 36.dp)
             .onFocusChanged { focused = it.isFocused }
             .clip(RoundedCornerShape(50))
@@ -895,7 +903,7 @@ fun SettingsDialogTextButton(
             style = MaterialTheme.typography.labelLarge,
             color = if (enabled) accent
             else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-            fontWeight = FontWeight.Medium,
+            fontWeight = if (emphasized) FontWeight.Bold else FontWeight.Medium,
         )
     }
 }
