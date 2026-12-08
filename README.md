@@ -44,6 +44,16 @@ npm run dev        # serves http://localhost:3000 (PORT to override)
 
 Copy `.env.example` to `.env` to set `GEMINI_API_KEY` / `APP_URL` if you wire up the optional AI features; neither is needed for the control API.
 
+### Related: Dispatcharr EPG Viewer
+
+The remote work in this branch has a companion project, [**Dispatcharr EPG Viewer**](https://github.com/TheRealGrosPlombs/dispatcharr-epg-viewer) — a small browser-based guide for the XMLTV output of [Dispatcharr](https://github.com/Dispatcharr/Dispatcharr) (a dark EPG grid with a red now-line and channel/program/description search). Its **one-click “remote play”** sends a channel to an AerioTV box on the LAN, so it is the consumer that the remote-control API and companion described above are built for. Reading the two together shows both halves of the story.
+
+The same repository carries the variants below on their own branches:
+
+- [`main` / `remote-play`](https://github.com/TheRealGrosPlombs/dispatcharr-epg-viewer) — the base guide with remote play to an AerioTV box.
+- [`remote-play-HA`](https://github.com/TheRealGrosPlombs/dispatcharr-epg-viewer/tree/remote-play-HA) — adds Home Assistant integration: it publishes what each box is playing (channel, now, next) over MQTT with auto-discovery.
+- [`vod`](https://github.com/TheRealGrosPlombs/dispatcharr-epg-viewer/tree/vod) — adds a **Movies & Shows** browser: the Dispatcharr VOD catalogue as a searchable poster grid, opening movies and series episodes on an AerioTV box.
+
 ## The AerioTV Family
 
 | App | Devices | Repository |
