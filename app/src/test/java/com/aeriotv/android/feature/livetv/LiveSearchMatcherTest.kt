@@ -87,4 +87,52 @@ class LiveSearchMatcherTest {
     @Test fun nullEpgIsChannelOnly() {
         assertTrue(run("roundup", map = null).channels.isEmpty())
     }
+
+    @Test
+    fun programHitsCoverTheWholeGuideByStartWithCap() {
+        val epg = mapOf(
+            alpha.guideMatchKey to listOf(
+                prog(alpha, "Late Match", now - 3 * hour, now - hour),
+                prog(alpha, "Match Night", now - hour / 2, now + hour),
+                prog(alpha, "Recap", now + 2 * hour, now + 3 * hour, sub = "Match"),
+                prog(alpha, "Match Night", now + 26 * hour, now + 27 * hour),
+            ),
+            bravo.guideMatchKey to listOf(
+                prog(bravo, "Big Match", now + hour, now + 2 * hour),
+                prog(bravo, "Big Match", now + hour, now + 2 * hour),
+            ),
+            charlie.guideMatchKey to listOf(prog(charlie, "Match Hidden", now + hour, now + 2 * hour)),
+        )
+        val r = LiveProgramIndex.build(epg).programHits(" MATCH ", now, listOf(alpha, bravo))
+        assertEquals(listOf(alpha, bravo, alpha), r.hits.map { it.channel })
+        assertEquals(false, r.truncated)
+        assertTrue(r.hits[0].isAiring(now))
+        val many = LiveProgramIndex.build(
+            mapOf(alpha.guideMatchKey to (0 until 250).map { prog(alpha, "Show", now + it * hour, now + it * hour + hour / 2) }),
+        ).programHits("show", now, listOf(alpha))
+        assertEquals(200, many.hits.size)
+        assertTrue(many.truncated)
+    }
+
+    @Test
+    fun channelNameFillerIsNotAProgram() {
+        val keys = LiveSearchMatcher.channelTitleKeys("ESPN2", "ESPN2HD.us")
+        assertEquals(setOf("espn2", "espn2hd"), keys)
+        assertEquals(emptySet<String>(), LiveSearchMatcher.channelTitleKeys(" ", null))
+        assertTrue(LiveSearchMatcher.isChannelTitle(" espn2 ", keys))
+        assertEquals(false, LiveSearchMatcher.isChannelTitle("ESPN2 College Football", keys))
+        val x = M3UChannel(id = "x", name = "ESPN2", url = "http://x/x", channelNumber = "1", groupTitle = "G", tvgID = "ESPN2HD.us")
+        val y = ch("Other", "2")
+        val epg = mapOf(
+            x.guideMatchKey to listOf(
+                prog(x, "ESPN2", now, now + hour),
+                prog(x, "SportsCenter on ESPN2", now + hour, now + 2 * hour),
+                prog(x, "espn2hd", now + 2 * hour, now + 3 * hour),
+            ),
+            y.guideMatchKey to listOf(prog(y, "ESPN2", now, now + hour)),
+        )
+        val r = LiveProgramIndex.build(epg).programHits("espn2", now, listOf(x, y))
+        assertEquals(listOf("ESPN2", "SportsCenter on ESPN2"), r.hits.map { it.programme.title })
+        assertEquals(listOf(y, x), r.hits.map { it.channel })
+    }
 }

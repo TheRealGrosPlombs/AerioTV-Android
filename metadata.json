@@ -1,0 +1,6 @@
+{
+  "name": "AerioTV Remote-Controlled Streaming Client",
+  "description": "Android TV streaming IPTV client with Electronic Program Guide, remote API control, and custom friendly device naming for multi-room automation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

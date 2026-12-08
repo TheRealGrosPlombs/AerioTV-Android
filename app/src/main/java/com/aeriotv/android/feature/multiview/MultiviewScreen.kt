@@ -1,5 +1,6 @@
 package com.aeriotv.android.feature.multiview
 
+import androidx.compose.foundation.layout.wrapContentHeight
 import kotlinx.coroutines.launch
 import com.aeriotv.android.ui.theme.decorTertiary
 import com.aeriotv.android.ui.scale.subtext
@@ -112,6 +113,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -149,6 +151,9 @@ import com.aeriotv.android.feature.settings.SettingsViewModel
 import com.aeriotv.android.feature.settings.bufferMillisFor
 
 private const val TAG = "MultiviewScreen"
+
+/** TV Multiview chrome auto-hide: Apple's MultiviewChromeState fadeDelayNs (5 s). */
+private const val MULTIVIEW_TV_CHROME_HIDE_MS = 5_000L
 
 /**
  * Multiview tile grid. Mirrors iOS MultiviewContainerView (Aerio/Features/
@@ -263,6 +268,12 @@ fun MultiviewScreen(
     val backgroundRequest = remember { mutableStateOf<MultiviewBackground.State?>(null) }
     val backgroundPositions = remember { mutableMapOf<Int, Long>() }
     val latestHeaders by rememberUpdatedState(httpHeaders)
+    // Background sweeps (EPG, VOD, DVR) hold while Multiview is up: their GC
+    // and Room churn dropped frames on every tile at once (EpgSweepGate).
+    DisposableEffect(Unit) {
+        com.aeriotv.android.core.data.repository.EpgSweepGate.onMultiviewShown()
+        onDispose { com.aeriotv.android.core.data.repository.EpgSweepGate.onMultiviewHidden() }
+    }
     DisposableEffect(Unit) {
         onDispose {
             val req = backgroundRequest.value
@@ -789,6 +800,29 @@ fun MultiviewScreen(
     val mvLivePlaylist by playlistVm.activePlaylistLive.collectAsState(initial = null)
     val mvCanSwitchStream = (mvLivePlaylist ?: mvPlaylistState.playlist)
         ?.let { with(it) { canSwitchStream() } } ?: false
+    // Live tiles' stream walk (Apple tile stepFailover parity): the same
+    // Dispatcharr calls and gate as the player's LiveFailoverStatusOverlay,
+    // read by each tile at walk time. Channel ids arrive as parameters.
+    val mvChannelsNow = androidx.compose.runtime.rememberUpdatedState(mvPlaylistState.channels)
+    val mvCanSwitchNow = androidx.compose.runtime.rememberUpdatedState(mvCanSwitchStream)
+    // Installed during composition, not in an effect: the tiles' AndroidView
+    // factories run before effects, and the first prime's ingest timeout
+    // (134 s when the tune can walk) is decided there.
+    MultiviewTileFailover.hooks = remember(playlistVm) {
+        com.aeriotv.android.core.playback.LiveStreamFailover.Hooks(
+            canSwitch = { id ->
+                mvCanSwitchNow.value && id.startsWith("disp:") &&
+                    mvChannelsNow.value.firstOrNull { it.id == id }?.dispatcharrChannelId != null
+            },
+            listStreamIds = { id ->
+                val pk = mvChannelsNow.value.firstOrNull { it.id == id }?.dispatcharrChannelId
+                if (pk == null) emptyList() else playlistVm.loadChannelStreams(pk).map { it.id }
+            },
+            currentStreamId = { uuid -> playlistVm.loadCurrentStreamId(uuid) },
+            changeStream = { uuid, streamId -> playlistVm.switchChannelStream(uuid, streamId).getOrThrow() },
+        )
+    }
+    DisposableEffect(playlistVm) { onDispose { MultiviewTileFailover.hooks = null } }
     fun tileSwitchChannel(tile: MultiviewTile): com.aeriotv.android.core.data.M3UChannel? =
         if (tile.kind != TileKind.Live) null
         else mvPlaylistState.channels.firstOrNull { it.id == tile.id }
@@ -1004,6 +1038,8 @@ fun MultiviewScreen(
                 }
             },
             onDismiss = { tileSwitchStreams = null },
+            // Apple MultiviewContainerView tile Switch Stream wording.
+            emptyText = "No alternate streams are available for this channel.",
         )
     }
 
@@ -1169,10 +1205,24 @@ fun MultiviewScreen(
     // Auto-hide stands down while a tile is being moved so the instruction
     // label cannot fade mid-move; the key restarts the timer when the move
     // finishes.
-    LaunchedEffect(chromeVisible, lastInteractionAt, relocatingIndex) {
-        if (chromeVisible && relocatingIndex == null) {
+    // Connection issue on the sole tile (Apple MultiviewContainerView
+    // connectionIssueChanged): summon and pin the chrome for the whole
+    // outage; the normal fade takes over again on recovery.
+    val soleTileIssue = selected.size == 1 && MultiviewTileFailover.issueTiles.value.isNotEmpty()
+    LaunchedEffect(soleTileIssue) {
+        if (soleTileIssue) {
+            Log.i(TAG, "[MV] connection issue on the sole tile; chrome pinned")
+            chromeVisible = true
+        }
+    }
+    LaunchedEffect(chromeVisible, lastInteractionAt, relocatingIndex, soleTileIssue) {
+        if (chromeVisible && relocatingIndex == null && !soleTileIssue) {
+            // TV: 5 s, Apple's MultiviewChromeState fade (the focus
+            // indicator and the tile pills ride on it); the 3 s single
+            // player value hid the tile pills two seconds before Apple TV.
             kotlinx.coroutines.delay(
-                com.aeriotv.android.feature.player.PLAYER_CHROME_HIDE_MS,
+                if (isTvDevice) MULTIVIEW_TV_CHROME_HIDE_MS
+                else com.aeriotv.android.feature.player.PLAYER_CHROME_HIDE_MS,
             )
             chromeVisible = false
         }
@@ -1968,6 +2018,51 @@ private fun Tile(
                         )
                     }
                 }
+                // Resolution / frame rate pill (bottom-right), the same
+                // readout the single player shows, fading with the tile
+                // chrome. A single tile runs the full player chrome, which
+                // carries its own pill (Logan 2026-11-04: tiles showed none).
+                val tileFormatBadge = com.aeriotv.android.feature.player
+                    .rememberVideoFormatBadge(tilePlayer, tile.id)
+                // The pipeline pill ("ExoPlayer · TS") sits to its left, the
+                // same wording and capsule as the single player's readout
+                // (Logan 2026-11-04: tiles showed only the format pill).
+                val tilePipeline = rememberTilePipelineLabel(tilePlayer)
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = chromeVisible && !singleTile &&
+                        (tileFormatBadge != null || tilePipeline != null),
+                    enter = androidx.compose.animation.fadeIn(),
+                    exit = androidx.compose.animation.fadeOut(),
+                    // Above the picture's bottom inset (the lowest 22%):
+                    // tickers and lower thirds fill it; the pill sat on ESPN2's
+                    // ticker (tvOS review 2026-11-05, Apple parity).
+                    // Apple MultiviewTileView.formatPill: 8 pt from the side,
+                    // max(8 pt, 22 percent) from the bottom, 6 pt between the
+                    // two pills (halved for the 960 dp canvas).
+                    modifier = Modifier.align(Alignment.TopEnd)
+                        .fillMaxHeight(0.78f)
+                        .wrapContentHeight(Alignment.Bottom)
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                ) {
+                    // Apple TV draws the tile pills at 14 pt on the 1920 pt
+                    // canvas (formatPillSize), 7 sp on the 960 dp one; the
+                    // Streamer drew them at 12 sp, 1.7 times Apple's size
+                    // (Logan 2026-11-06: "they don't look as nice as Apple
+                    // TV"). iPad 12 and iPhone 10 stay.
+                    val pillSize = if (com.aeriotv.android.ui.settings.rememberIsTvDevice()) 7.sp
+                    else if (LocalConfiguration.current.smallestScreenWidthDp >= 600) 12.sp else 10.sp
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (tilePipeline != null) {
+                            MultiviewTilePill(text = tilePipeline, fontSize = pillSize)
+                        }
+                        if (tileFormatBadge != null) {
+                            MultiviewTilePill(text = tileFormatBadge, fontSize = pillSize)
+                        }
+                    }
+                }
                 // Audio-focus indicator. centerIcon mode shows the speaker icon over
                 // the active tile while the chrome is visible. grayPersistent and
                 // themeFading are border-only, handled above on the outer Box.
@@ -2244,8 +2339,35 @@ private fun ExoTile(
     // last clean-end reconnect opened, [1] = the streak (1 = reconnect now,
     // then 5 s / 15 s / 30 s / 60 s), [2] = 1 while a reconnect is waiting.
     // Reset by Retry, by a swap, and by 60 s of healthy playback.
-    val tileCleanEnd = remember { longArrayOf(0L, 0L, 0L) }
+    // [3] = clean ends in a row whose session delivered under 256 KB.
+    val tileCleanEnd = remember { longArrayOf(0L, 0L, 0L, 0L) }
     val tileRetrySerial = remember { mutableIntStateOf(0) }
+    // Live tile stream walk and 503 handling (Apple TSHLSRemuxer tile
+    // parity): the player's LiveStreamFailover, one per tile, walking on the
+    // tile's own connection through the screen's hooks.
+    val failoverScope = remember {
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate + kotlinx.coroutines.SupervisorJob())
+    }
+    val failover = remember {
+        com.aeriotv.android.core.playback.LiveStreamFailover(failoverScope, surface = "tile")
+            .also { it.hooks = MultiviewTileFailover.tileHooks }
+    }
+    val failoverStatus by failover.statusText.collectAsState()
+    // [0] "Channel is stopping" same-url retries, [1] ms waited on them,
+    // [2] when this tile last released its own connection (elapsed ms),
+    // [3] standing retries, [4] tune serial (a pending timer from an older
+    // tune is dropped), [5] 1 while the current prime has had no byte.
+    // Reset by a channel change; [0], [1] and [3] also by steady playback.
+    val tile503 = remember { longArrayOf(0L, 0L, 0L, 0L, 0L, 0L) }
+    val tileServerReason = remember { mutableStateOf<String?>(null) }
+    val liveTileIdRef = remember { mutableStateOf(if (tile.kind == TileKind.Live) tile.id else null) }
+    DisposableEffect(Unit) {
+        onDispose {
+            failover.onWalkOutcome = null
+            failover.resetWalk()
+            failoverScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
     // Always-on playback tracer (tag AerioTrace), one per tile. The "press"
     // is the tune that opened this tile, so press->firstFrame measures a
     // multiview tile start the same way the live holder measures a zap.
@@ -2343,7 +2465,20 @@ private fun ExoTile(
                 vodDataSourceFactory
                     ?: tracer.wrapDataSourceFactory(
                         com.aeriotv.android.core.playback.ServerHlsGuard.Factory(
-                            forceHlsTile.wrap(liveCalls.newFactory(headers, tileUserAgent, 30_000)),
+                            // A tune that can walk keeps its ingest open across the
+                            // whole walk (Apple 5267c55, 134 s); the silent-start
+                            // deadline owns the silence.
+                            forceHlsTile.wrap(
+                                liveCalls.newFactory(
+                                    headers,
+                                    tileUserAgent,
+                                    if (failover.canWalk(liveTileIdRef.value)) {
+                                        com.aeriotv.android.core.playback.LiveStreamFailover.WALK_INGEST_TIMEOUT_MS.toInt()
+                                    } else {
+                                        30_000
+                                    },
+                                ),
+                            ),
                         ),
                     )
             }
@@ -2442,6 +2577,134 @@ private fun ExoTile(
             MultiviewTilePlayers.register(player)
             com.aeriotv.android.core.playback.PlaybackActivityTracker.playerCreated()
 
+            // ---- Live tile stream walk and 503 handling (Apple tile parity) ----
+            // Bytes feed the silent-start deadline exactly as the live holder's
+            // tracer does (AerioExoPlayerHolder onFirstByte / onByteActivity).
+            tracer.onFirstByte = {
+                tile503[5] = 0L
+                failover.noteFirstByte()
+            }
+            tracer.onByteActivity = { failover.noteBytes() }
+            failover.isTuneActive = { id ->
+                liveTileIdRef.value == id && tileError.value == null && tileLimit.value == null &&
+                    playerRef.value?.let { it.playbackState != Player.STATE_IDLE } == true
+            }
+            // A 503 stops the tile on purpose before walking: that is not the
+            // tune going away (Apple 6c5b9c2).
+            failover.isTuneWanted = { id ->
+                liveTileIdRef.value == id && tileError.value == null && tileLimit.value == null &&
+                    playerRef.value != null
+            }
+            // Arm the walk for the prime that just started. An internal re-prime
+            // keeps the status line it was showing until the first byte.
+            fun armLiveTune(userInitiated: Boolean) {
+                val id = liveTileIdRef.value ?: return
+                tile503[5] = 1L
+                val keep = failover.statusText.value
+                failover.onLiveTune(id, channelNameNow.value, userInitiated)
+                if (!userInitiated && keep != null) failover.publishServerStatus(keep)
+            }
+            // The tile re-opened its own channel: a "Channel is stopping" now is
+            // this tile's previous session draining (Apple 65c0663).
+            fun noteLiveReprime(userInitiated: Boolean) {
+                if (liveTileIdRef.value == null) return
+                tile503[2] = android.os.SystemClock.elapsedRealtime()
+                armLiveTune(userInitiated)
+            }
+            // A delayed step of this tune; dropped when the tile is gone or
+            // the channel changed meanwhile.
+            fun scheduleLive(delayMs: Long, what: String, block: () -> Unit) {
+                val serial = tile503[4]
+                failoverScope.launch {
+                    kotlinx.coroutines.delay(delayMs)
+                    if (serial != tile503[4] || playerRef.value == null || currentUrlRef.value.isBlank()) {
+                        Log.i(TAG, "[RECOVER] tile ${channelNameNow.value} $what dropped (tile gone or channel changed)")
+                        return@launch
+                    }
+                    block()
+                }
+            }
+            fun reprimeLive(why: String) {
+                val p = playerRef.value ?: return
+                val u = currentUrlRef.value
+                if (u.isBlank()) return
+                liveCalls.setSource(p) { buildTileMediaSource(u, dataSourceFactory()) }
+                tracer.recover(why)
+                tracer.markTuneStart(channelNameNow.value, traceKind)
+                p.prepare()
+                p.playWhenReady = !paused
+                armLiveTune(userInitiated = false)
+            }
+            // Apple scheduleStandingRetry: 15 s, 30 s, then every 60 s, quoting
+            // the server when it said something.
+            fun standingRetry(reason: String) {
+                tile503[3] += 1
+                val n = tile503[3].toInt()
+                val delayMs = com.aeriotv.android.core.playback.TileLive503Policy.standingRetryDelayMs(n)
+                failover.disarm()
+                liveCalls.stop(player)
+                failover.showServerStatus(tileServerReason.value, "Reconnecting...")
+                Log.i(TAG, "[RECOVER] tile ${channelNameNow.value} standing retry #$n in ${delayMs}ms ($reason)")
+                scheduleLive(delayMs, "standing retry") { reprimeLive("tile standing retry #$n") }
+            }
+            failover.onWalkOutcome = { from503, outcome ->
+                when {
+                    // The 503 had no connection to keep: start a fresh pipeline
+                    // on the stream the server just switched to.
+                    from503 && outcome == com.aeriotv.android.core.playback.LiveStreamFailover.WalkOutcome.SWITCHED ->
+                        scheduleLive(com.aeriotv.android.core.playback.TileLive503Policy.POST_SWITCH_RESTART_MS, "post-switch start") {
+                            reprimeLive("tile 503 walk step")
+                        }
+                    from503 || outcome == com.aeriotv.android.core.playback.LiveStreamFailover.WalkOutcome.EXHAUSTED ->
+                        standingRetry("walk ${outcome.name.lowercase()}")
+                }
+            }
+            // An explained Dispatcharr 503, parsed exactly as the live holder
+            // parses it ([Dispatcharr503]); the tile's recovery is Apple's tile.
+            fun handleTile503(info: com.aeriotv.android.core.playback.Dispatcharr503.Info) {
+                if (liveTileIdRef.value == null) return
+                tileServerReason.value = info.reason
+                val now = android.os.SystemClock.elapsedRealtime()
+                when (
+                    val a = com.aeriotv.android.core.playback.TileLive503Policy.decide(
+                        info, tile503[0].toInt(), tile503[1], tile503[2], now,
+                    )
+                ) {
+                    is com.aeriotv.android.core.playback.TileLive503Policy.Action.SameUrlRetry -> {
+                        tile503[0] = a.attempt.toLong()
+                        tile503[1] = a.waitedMs
+                        Log.i(
+                            TAG,
+                            "[RECOVER] tile ${channelNameNow.value} 503 reason=\"${info.reason}\"; same-URL retry " +
+                                "${a.attempt} in ${a.delayMs}ms (server retryAfter=${info.retryAfterMs}ms, " +
+                                "waited ${a.waitedMs}ms of ${a.budgetMs}ms" +
+                                (if (a.drainingOwn) ", draining this tile's own previous session" else "") + ")",
+                        )
+                        failover.disarm()
+                        liveCalls.stop(player)
+                        failover.publishServerStatus("Reconnecting...")
+                        scheduleLive(a.delayMs, "channel-stopping retry") {
+                            reprimeLive("tile 503 stopping retry ${a.attempt}")
+                        }
+                    }
+                    com.aeriotv.android.core.playback.TileLive503Policy.Action.Walk -> {
+                        // No connection is open (the response WAS the failure);
+                        // the walk's outcome restarts the pipeline or falls to
+                        // the standing retry.
+                        liveCalls.stop(player)
+                        failover.onServer503(info.reason)
+                    }
+                    com.aeriotv.android.core.playback.TileLive503Policy.Action.StandingRetry -> {
+                        Log.i(
+                            TAG,
+                            "[FAILOVER] 503 reason=\"${info.reason}\" after this tile's own release; " +
+                                "no stream walk, standing retry channel=${channelNameNow.value}",
+                        )
+                        standingRetry("503 ${info.reason}")
+                    }
+                }
+            }
+
             // Bounded re-prepare on fatal error, copying the cooldown shape
             // of AerioExoPlayerHolder.forceReload (5s cooldown, 3 attempts,
             // counter reset on recovery). Without it a tile hitting an HTTP
@@ -2474,6 +2737,9 @@ private fun ExoTile(
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     if (playbackState == Player.STATE_READY) {
                         consecutiveRetries = 0
+                        tile503[0] = 0L
+                        tile503[1] = 0L
+                        tile503[3] = 0L
                         // Task #150: a retry reached steady playback.
                         tileError.value = null
                         tileLimit.value = null
@@ -2495,15 +2761,42 @@ private fun ExoTile(
                         val verifier = com.aeriotv.android.core.playback.StreamEndVerifier
                         val now = android.os.SystemClock.elapsedRealtime()
                         val since = now - tileCleanEnd[0]
+                        // Only a session that delivered data counts as healthy
+                        // playback (Apple parity 890f521: 34 closes after 188 B
+                        // each restarted the ladder every 2 minutes).
+                        val sessionBytes = tracer.feedSinceTune().first
+                        val delivered = sessionBytes >= verifier.EMPTY_SESSION_BYTES
+                        tileCleanEnd[3] = verifier.emptyRunAfter(tileCleanEnd[3].toInt(), sessionBytes).toLong()
+                        if (verifier.stopsReconnects(tileCleanEnd[3].toInt())) {
+                            Log.w(
+                                TAG,
+                                "[RECONNECT] tile $channelName upstream closed the live stream after $sessionBytes B; " +
+                                    "${tileCleanEnd[3]} empty sessions in a row, stopping reconnects",
+                            )
+                            tracer.recover("tile ${tileCleanEnd[3]} consecutive empty sessions; stopping")
+                            tileCleanEnd[0] = 0L
+                            tileCleanEnd[1] = 0L
+                            tileCleanEnd[3] = 0L
+                            tileError.value = null
+                            failover.halt("stream ended notice")
+                            tileLimit.value =
+                                com.aeriotv.android.core.playback.DispatcharrConnectionLimit.STREAM_ENDED
+                            liveCalls.stop(player)
+                            return
+                        }
                         tileCleanEnd[1] =
-                            if (tileCleanEnd[0] > 0L && since < verifier.HEALTHY_RESET_MS) {
+                            if (!delivered || (tileCleanEnd[0] > 0L && since < verifier.HEALTHY_RESET_MS)) {
                                 tileCleanEnd[1] + 1
                             } else {
                                 1L
                             }
                         val streak = tileCleanEnd[1].toInt()
                         val backoffMs = verifier.backoffMs(streak)
-                        Log.w(TAG, "[RECOVER] tile $channelName clean end #$streak; reconnecting in ${backoffMs}ms")
+                        Log.w(
+                            TAG,
+                            "[RECOVER] tile $channelName clean end #$streak; reconnecting in ${backoffMs}ms " +
+                                "(session $sessionBytes B, empty in a row ${tileCleanEnd[3]})",
+                        )
                         tracer.recover("tile clean end #$streak; reconnect in ${backoffMs}ms")
                         tileCleanEnd[2] = 1L
                         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate).launch {
@@ -2540,6 +2833,7 @@ private fun ExoTile(
                             tracer.markTuneStart(channelName, traceKind)
                             player.prepare()
                             player.playWhenReady = !paused
+                            noteLiveReprime(userInitiated = false)
                         }
                     }
                 }
@@ -2564,14 +2858,22 @@ private fun ExoTile(
                         tracer.markTuneStart(channelName, traceKind)
                         player.prepare()
                         player.playWhenReady = !paused
+                        noteLiveReprime(userInitiated = false)
                         return
                     }
                     if (!isVod && tile.kind != TileKind.Dvr) {
                         com.aeriotv.android.core.playback.DispatcharrConnectionLimit.parse(error)?.let { notice ->
                             Log.w(TAG, "[LIMIT] tile $channelName ${notice.kind} \"${notice.message}\"; waiting for Retry")
                             tileError.value = null
+                            failover.halt("connection limit notice")
                             tileLimit.value = notice
                             return
+                        }
+                        if (tile.kind == TileKind.Live) {
+                            com.aeriotv.android.core.playback.Dispatcharr503.parse(error)?.let { info ->
+                                handleTile503(info)
+                                return
+                            }
                         }
                     }
                     // Audio sink could not be created or written (the device's
@@ -2591,6 +2893,7 @@ private fun ExoTile(
                         tracer.markTuneStart(channelName, traceKind)
                         player.prepare()
                         player.playWhenReady = !paused
+                        noteLiveReprime(userInitiated = false)
                         return
                     }
                     // A format this device's decoders can NEVER play (wrong
@@ -2629,6 +2932,7 @@ private fun ExoTile(
                     tracer.recover("tile re-prepare attempt=$consecutiveRetries")
                     tracer.markTuneStart(channelName, traceKind)
                     player.prepare()
+                    noteLiveReprime(userInitiated = false)
                 }
             })
 
@@ -2643,11 +2947,17 @@ private fun ExoTile(
                     tileLimit.value = null
                     tileCleanEnd[0] = 0L
                     tileCleanEnd[1] = 0L
+                    tileCleanEnd[3] = 0L
                     tileTuneWall[0] = System.currentTimeMillis() / 1000.0
                     liveCalls.setSource(p) { buildTileMediaSource(u, dataSourceFactory()) }
                     tracer.recover("tile error-overlay retry")
                     tracer.markTuneStart(channelName, traceKind)
                     p.prepare()
+                    tile503[0] = 0L
+                    tile503[1] = 0L
+                    tile503[3] = 0L
+                    tile503[4] += 1
+                    noteLiveReprime(userInitiated = false)
                 }
             }
 
@@ -2657,6 +2967,7 @@ private fun ExoTile(
                 tracer.markTuneStart(channelName, traceKind)
                 player.prepare()
                 currentUrlRef.value = url
+                armLiveTune(userInitiated = true)
             }
 
             // Inflated (not PlayerView(ctx)) because surface_type is a
@@ -2730,7 +3041,17 @@ private fun ExoTile(
                 tileLimit.value = null
                 tileCleanEnd[0] = 0L
                 tileCleanEnd[1] = 0L
+                tileCleanEnd[3] = 0L
                 tileTuneWall[0] = System.currentTimeMillis() / 1000.0
+                // A channel change starts a fresh walk and fresh 503 counters;
+                // any timer of the old channel is dropped by the serial.
+                tile503[0] = 0L
+                tile503[1] = 0L
+                tile503[2] = 0L
+                tile503[3] = 0L
+                tile503[4] += 1
+                tileServerReason.value = null
+                liveTileIdRef.value = if (tile.kind == TileKind.Live) tile.id else null
                 // setSource closes the old channel's live connection once the
                 // player has dropped it; the swap factory is built inside so
                 // the new source's tracker is never the one retired.
@@ -2752,7 +3073,11 @@ private fun ExoTile(
                                         liveCalls.newFactory(
                                             headers,
                                             "AerioTV/${com.aeriotv.android.BuildConfig.VERSION_NAME} (Android; ${android.os.Build.MODEL})",
-                                            8_000,
+                                            if (failover.canWalk(liveTileIdRef.value)) {
+                                                com.aeriotv.android.core.playback.LiveStreamFailover.WALK_INGEST_TIMEOUT_MS.toInt()
+                                            } else {
+                                                8_000
+                                            },
                                         ),
                                     ),
                                 )
@@ -2764,6 +3089,13 @@ private fun ExoTile(
                 tracer.markTuneStart(channelName, traceKind)
                 player.prepare()
                 currentUrlRef.value = url
+                val liveId = liveTileIdRef.value
+                if (liveId != null) {
+                    tile503[5] = 1L
+                    failover.onLiveTune(liveId, channelName, userInitiated = true)
+                } else {
+                    failover.onLiveTune(null, null, userInitiated = false)
+                }
             }
             // Flip audio on focus change: volume only, no track change, so the
             // video never stalls on the switch. A tile that had to fall back to
@@ -2788,6 +3120,8 @@ private fun ExoTile(
         },
         onRelease = { _ ->
             Log.i(TAG, "Tile ExoPlayer releasing: $channelName")
+            failover.halt("tile released")
+            tile503[4] += 1
             forceHlsTile.end("tile released")
             statsStopRef.value?.set(true)
             onPlayer(null)
@@ -2831,9 +3165,13 @@ private fun ExoTile(
         while (true) {
             kotlinx.coroutines.delay(1_000L)
             tracer.tick(p)
+            // A walk-capable tile waiting for its first byte belongs to the
+            // silent-start deadline and the stream walk, not this watchdog: a
+            // re-prime there would drop the one connection the walk keeps open.
+            val walkOwnsSilence = tile503[5] == 1L && failover.canWalk(liveTileIdRef.value)
             if (traceKind == "live" && p.playWhenReady &&
                 p.playbackState == androidx.media3.common.Player.STATE_BUFFERING &&
-                tileError.value == null && tileLimit.value == null
+                tileError.value == null && tileLimit.value == null && !walkOwnsSilence
             ) {
                 // Only a SILENT loader re-primes: a tile refilling toward the
                 // 10 s resume gate can buffer for two bursts (~19 s) while
@@ -2866,6 +3204,26 @@ private fun ExoTile(
     // Task #150 (iOS parity): tile playback-error overlay. Real error text,
     // a Retry button, and an auto-reconnect loop on an escalating 5s->30s
     // delay. STATE_READY in the listener clears it.
+    // Live status line (Apple tile overlay): "Reconnecting...", "Server:
+    // <reason>. Trying another stream...", with the loading detail line
+    // ("Connecting to server", "Waiting for stream data"). A tile hidden
+    // behind a full-screen tile shows no Reconnecting / Retrying spinner.
+    val tileStatus = failoverStatus
+    if (tile.kind == TileKind.Live && tileStatus != null && tileError.value == null && tileLimit.value == null &&
+        !(paused && (tileStatus.startsWith("Reconnecting") || tileStatus.startsWith("Retrying")))
+    ) {
+        com.aeriotv.android.feature.player.TileLiveStatus(
+            statusText = tileStatus,
+            isTv = com.aeriotv.android.ui.settings.rememberIsTvDevice(),
+            sample = { tracer.loadingSnapshot() },
+        )
+    }
+    // Connection issue for the screen's sole-tile chrome pin.
+    val issueKey = remember { Any() }
+    val hasIssue = tile.kind == TileKind.Live &&
+        (tileStatus != null || tileError.value != null || tileLimit.value != null)
+    LaunchedEffect(hasIssue) { MultiviewTileFailover.reportIssue(issueKey, hasIssue) }
+    DisposableEffect(issueKey) { onDispose { MultiviewTileFailover.reportIssue(issueKey, false) } }
     tileLimit.value?.let { notice ->
         com.aeriotv.android.feature.player.ConnectionLimitCard(
             notice = notice,
@@ -2873,15 +3231,23 @@ private fun ExoTile(
             compact = true,
             onRetry = {
                 tileRetrySerial.intValue += 1
+                // Retry is a fresh tune: the walk starts over.
+                failover.resetWalk()
                 tileRetryRef.value?.invoke()
             },
         )
     }
     if (tileLimit.value == null) tileError.value?.let { errMsg ->
+        // Apple reconnectStatusText: "Retrying in Ns" while the countdown
+        // runs, "Reconnecting…" while the retry itself runs.
+        var retryCountdown by remember { mutableIntStateOf(0) }
         LaunchedEffect(tileRetrySerial.intValue) {
-            kotlinx.coroutines.delay(
-                minOf(30, 5 shl minOf(tileRetrySerial.intValue, 3)) * 1_000L,
-            )
+            val seconds = minOf(30, 5 shl minOf(tileRetrySerial.intValue, 3))
+            for (left in seconds downTo 1) {
+                retryCountdown = left
+                kotlinx.coroutines.delay(1_000L)
+            }
+            retryCountdown = 0
             tileRetrySerial.intValue += 1
             tileRetryRef.value?.invoke()
         }
@@ -2905,8 +3271,14 @@ private fun ExoTile(
                 textAlign = TextAlign.Center,
                 maxLines = 3,
             )
+            Text(
+                text = if (retryCountdown > 0) "Retrying in ${retryCountdown}s" else "Reconnecting\u2026",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White.copy(alpha = 0.7f),
+            )
             Button(onClick = {
                 tileRetrySerial.intValue += 1
+                failover.resetWalk()
                 tileRetryRef.value?.invoke()
             }) {
                 Text("Retry")
@@ -2943,6 +3315,80 @@ private fun ExoTile(
     }
 }
 
+/**
+ * Pipeline label for a tile's player, the same wording the single player's
+ * readout uses ("ExoPlayer · TS", "ExoPlayer · HLS"), derived from the URI
+ * the tile actually loaded with the routing [buildTileMediaSource] applies.
+ * Updates on every media item change; null while nothing is loaded.
+ */
+/**
+ * One Multiview tile pill, Apple's capsule (TVVideoFormatBadge and the tile
+ * pipeline pill): semibold text in white at 85 percent (raised from Apple's
+ * 55 percent, Logan 2026-11-06: the pills were tough to read on the Streamer;
+ * Apple matches), side padding 16/18
+ * and vertical padding 10/18 of the font size, on a neutral translucent
+ * capsule standing in for the ultra-thin material: measured on the Apple TV
+ * simulator the material reads as about gray 150 at 60 percent over the
+ * picture (lighter on a dark scene, darker on a bright one), where a white
+ * 14 percent fill vanished on a bright scene.
+ */
+@Composable
+internal fun MultiviewTilePill(text: String, fontSize: androidx.compose.ui.unit.TextUnit) {
+    val density = LocalDensity.current
+    val sidePad = with(density) { (fontSize.toPx() * 16f / 18f).toDp() }
+    val vertPad = with(density) { (fontSize.toPx() * 10f / 18f).toDp() }
+    Text(
+        text = text,
+        fontSize = fontSize,
+        lineHeight = fontSize * 1.2f,
+        fontWeight = FontWeight.SemiBold,
+        color = Color.White.copy(alpha = 0.85f),
+        maxLines = 1,
+        modifier = Modifier
+            .clip(androidx.compose.foundation.shape.CircleShape)
+            .background(Color(0.59f, 0.59f, 0.59f, 0.60f))
+            .padding(horizontal = sidePad, vertical = vertPad),
+    )
+}
+
+@androidx.compose.runtime.Composable
+internal fun rememberTilePipelineLabel(player: ExoPlayer?): String? {
+    var label by remember(player) {
+        mutableStateOf(player?.currentMediaItem?.localConfiguration?.uri?.toString()?.let(::tilePipelineLabel))
+    }
+    androidx.compose.runtime.DisposableEffect(player) {
+        val p = player ?: return@DisposableEffect onDispose { }
+        val listener = object : androidx.media3.common.Player.Listener {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                label = mediaItem?.localConfiguration?.uri?.toString()?.let(::tilePipelineLabel)
+            }
+            override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+                label = p.currentMediaItem?.localConfiguration?.uri?.toString()?.let(::tilePipelineLabel)
+            }
+        }
+        p.addListener(listener)
+        onDispose { p.removeListener(listener) }
+    }
+    return label
+}
+
+internal fun tilePipelineLabel(url: String): String {
+    val forcedHls = com.aeriotv.android.core.playback.ForceHls.isForcedHlsUrl(url)
+    val path = url.substringBefore('?').substringBefore('#')
+    val ext = path.substringAfterLast('/').substringAfterLast('.', "").lowercase()
+    val kind = when {
+        ext == "m3u8" || forcedHls -> "HLS"
+        ext == "ts" || url.contains("/proxy/ts/", ignoreCase = true) -> "TS"
+        ext == "mpd" -> "DASH"
+        ext in setOf("mp4", "m4v", "mov") -> "MP4"
+        ext == "mkv" -> "MKV"
+        ext == "webm" -> "WebM"
+        ext.isNotEmpty() && ext.length <= 4 -> ext.uppercase()
+        else -> "Auto"
+    }
+    return "ExoPlayer \u00B7 $kind"
+}
+
 @OptIn(UnstableApi::class)
 internal fun buildTileMediaSource(
     requestedUrl: String,
@@ -2958,8 +3404,9 @@ internal fun buildTileMediaSource(
     return when {
         url.endsWith(".m3u8", ignoreCase = true) || forcedHls ->
             HlsMediaSource.Factory(dataSourceFactory)
-                // A Dispatcharr connection-limit refusal is shown, never re-GET.
-                .setLoadErrorHandlingPolicy(com.aeriotv.android.core.playback.DispatcharrConnectionLimit.LoadErrorPolicy())
+                // A connection-limit refusal or an explained 503 is handled by
+                // the tile, never re-GET by Media3.
+                .setLoadErrorHandlingPolicy(TileLiveLoadErrorPolicy())
                 .createMediaSource(mediaItem)
         url.endsWith(".ts", ignoreCase = true) ||
             url.contains("/proxy/ts/", ignoreCase = true) -> {
@@ -2975,7 +3422,7 @@ internal fun buildTileMediaSource(
                     .toTypedArray()
             }
             ProgressiveMediaSource.Factory(dataSourceFactory, extractors)
-                .setLoadErrorHandlingPolicy(com.aeriotv.android.core.playback.DispatcharrConnectionLimit.LoadErrorPolicy())
+                .setLoadErrorHandlingPolicy(TileLiveLoadErrorPolicy())
                 .createMediaSource(mediaItem)
         }
         else -> DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(mediaItem)

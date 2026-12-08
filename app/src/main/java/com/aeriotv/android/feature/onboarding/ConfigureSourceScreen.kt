@@ -11,6 +11,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +27,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
@@ -102,6 +106,10 @@ fun ConfigureSourceScreen(
     sourceType: SourceType,
     onBack: () -> Unit,
     viewModel: PlaylistViewModel = hiltViewModel(),
+    /** A setup copied from the device showing a user QR was applied: the Dispatcharr playlist id, or null. */
+    onSetupReceived: (String?) -> Unit = {},
+    /** Settings host: room for the floating tab bar so the last field scrolls clear of it. */
+    bottomInset: androidx.compose.ui.unit.Dp = 0.dp,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
 
@@ -155,6 +163,106 @@ fun ConfigureSourceScreen(
         // Probe DVR access now so the recording row knows the account's
         // access; Connect reuses the result.
         viewModel.probeScannedDvrAccess()
+    }
+
+    // User QR from a device on this network (docs/DeviceSetupHandoff.md): look
+    // for the device showing it for 3 s; found = offer to copy its whole setup.
+    val userQrContext = androidx.compose.ui.platform.LocalContext.current
+    val userQrScope = androidx.compose.runtime.rememberCoroutineScope()
+    var userQrProbing by remember { mutableStateOf(false) }
+    var userQrPick by remember { mutableStateOf<Pair<com.aeriotv.android.core.setup.UserQrRequest.Found, com.aeriotv.android.core.qr.ScannedCode.Result.UserKey>?>(null) }
+    var userQrRequest by remember { mutableStateOf<Pair<com.aeriotv.android.core.setup.UserQrRequest.Found, com.aeriotv.android.core.qr.ScannedCode.Result.UserKey>?>(null) }
+    val onScannedUserKey: (com.aeriotv.android.core.qr.ScannedCode.Result.UserKey) -> Unit = { k ->
+        userQrProbing = true
+        userQrScope.launch {
+            val found = com.aeriotv.android.core.setup.UserQrRequest.find(userQrContext, k.apiKey)
+            userQrProbing = false
+            if (found == null) applyUserKey(k) else userQrPick = found to k
+        }
+    }
+    userQrRequest?.let { (found, k) ->
+        com.aeriotv.android.feature.devicesetup.TvSetupScreen(
+            addPlaylist = { req, id -> viewModel.addFromSetup(req, id) },
+            onCancel = { userQrRequest = null },
+            onDone = { pid -> userQrRequest = null; onSetupReceived(pid) },
+            request = com.aeriotv.android.feature.devicesetup.TvSetupViewModel.Request(found, k.apiKey),
+            onImportUserOnly = { userQrRequest = null; applyUserKey(k) },
+        )
+        return
+    }
+    if (userQrProbing) {
+        androidx.compose.ui.window.Dialog(onDismissRequest = {}) {
+            androidx.compose.foundation.layout.Row(
+                Modifier.background(MaterialTheme.colorScheme.surface, androidx.compose.foundation.shape.RoundedCornerShape(16.dp)).padding(20.dp),
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                androidx.compose.material3.CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                Text("Looking for the device showing this code", color = MaterialTheme.colorScheme.onSurface)
+            }
+        }
+    }
+    userQrPick?.let { (found, k) ->
+        var userOnly by remember(found) { mutableStateOf(false) }
+        // Headline, card, and buttons as in Set up another device (SetUpTvScreen, 12 dp spacing, 560 dp column), sized to content.
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = { userQrPick = null },
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            // Sized to its content: the card ends just below Cancel.
+            Column(
+                Modifier.fillMaxWidth()
+                    .then(Modifier.windowInsetsPadding(androidx.compose.foundation.layout.WindowInsets.safeDrawing))
+                    .padding(16.dp),
+                horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
+            ) {
+                Column(
+                    Modifier.widthIn(max = 560.dp).fillMaxWidth()
+                        .clip(androidx.compose.foundation.shape.RoundedCornerShape(24.dp))
+                        .background(MaterialTheme.colorScheme.background)
+                        .verticalScroll(rememberScrollState())
+                        .padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 20.dp),
+                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        "Copy from ${found.name}",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                    Text(
+                        "Copy every playlist and profile from ${found.name}, or add just the user in this code.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Column(
+                        Modifier.fillMaxWidth().clip(androidx.compose.foundation.shape.RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.55f))
+                            .selectableGroup(),
+                    ) {
+                        listOf(false to "Copy entire setup from this device", true to "Import this user only").forEach { (value, label) ->
+                            androidx.compose.foundation.layout.Row(
+                                Modifier.fillMaxWidth()
+                                    .selectable(selected = userOnly == value, onClick = { userOnly = value }, role = androidx.compose.ui.semantics.Role.RadioButton)
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                            ) {
+                                androidx.compose.material3.RadioButton(selected = userOnly == value, onClick = null)
+                                Text(label, modifier = Modifier.padding(start = 12.dp), color = MaterialTheme.colorScheme.onBackground)
+                            }
+                        }
+                    }
+                    androidx.compose.material3.Button(
+                        onClick = {
+                            userQrPick = null
+                            if (userOnly) applyUserKey(k) else userQrRequest = found to k
+                        },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp),
+                    ) { Text("Continue") }
+                    androidx.compose.material3.OutlinedButton(onClick = { userQrPick = null }, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
+                }
+            }
+        }
     }
 
     val cardIcon: ImageVector
@@ -225,13 +333,16 @@ fun ConfigureSourceScreen(
                     start = vp.gutter,
                     end = vp.gutter,
                     top = if (isTv) 32.dp else 12.dp,
-                    bottom = if (isTv) 64.dp else 32.dp,
+                    bottom = if (isTv) 64.dp else 32.dp + bottomInset,
                 ),
             contentAlignment = androidx.compose.ui.Alignment.TopCenter,
         ) {
+        // TV: the details form takes a 600 dp column (Apple e5cb037: the
+        // Edit Playlist reading column, not the full width).
+        val formMaxWidth = if (isTv) 600.dp else vp.onboardingMaxWidth
         Column(
-            modifier = if (vp.onboardingMaxWidth != androidx.compose.ui.unit.Dp.Unspecified)
-                Modifier.widthIn(max = vp.onboardingMaxWidth).fillMaxWidth()
+            modifier = if (formMaxWidth != androidx.compose.ui.unit.Dp.Unspecified)
+                Modifier.widthIn(max = formMaxWidth).fillMaxWidth()
             else
                 Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -271,7 +382,7 @@ fun ConfigureSourceScreen(
                         viewModel = viewModel,
                         authMode = dispatcharrAuthMode,
                         scannedUser = scannedUser,
-                        onUserKey = applyUserKey,
+                        onUserKey = onScannedUserKey,
                         onAuthModeChange = { mode ->
                             dispatcharrAuthMode = mode
                             viewModel.onSourceTypeChange(

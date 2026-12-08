@@ -13,7 +13,10 @@ import io.ktor.server.application.ApplicationCall
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.embeddedServer
-import io.ktor.server.request.receiveText
+import io.ktor.server.request.receiveChannel
+import io.ktor.server.routing.route
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.readAvailable
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
@@ -37,7 +40,41 @@ class SetupReceiver(
     private val context: Context,
     /** Called on the server's coroutine with a verified payload. */
     private val onPayload: (SetupProtocol.Payload) -> Unit,
+    /**
+     * False for the user QR request mode (docs/DeviceSetupHandoff.md): the
+     * offer goes straight to the showing device in a POST /user-qr, so no
+     * advert is needed for a sender to find this receiver.
+     */
+    private val advertise: Boolean = true,
 ) {
+    companion object {
+        /**
+         * Public keys this device is offering right now (Apple
+         * SetupReceiver.ownPk). Discovery drops any advert carrying one, so
+         * a device never offers to set up itself: the phone and tablet each
+         * showed their own "Waiting for setup" dock card over their own
+         * receiver screen, covering its Cancel button (2026-11-07).
+         */
+        private val ownPks = java.util.concurrent.ConcurrentHashMap<SetupReceiver, ByteArray>()
+        fun isOwnPk(pk: ByteArray): Boolean = ownPks.values.any { it.contentEquals(pk) }
+        private const val TAG = "AerioSetup"
+        internal const val MAX_BODY = 256L * 1024L
+
+        /** Reads the whole body, or returns null once it passes [max] bytes. */
+        internal suspend fun readCapped(ch: ByteReadChannel, max: Long): ByteArray? {
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            while (true) {
+                val n = ch.readAvailable(buf, 0, buf.size)
+                if (n < 0) break
+                if (n == 0) { if (ch.isClosedForRead) break else continue }
+                out.write(buf, 0, n)
+                if (out.size() > max) return null
+            }
+            return out.toByteArray()
+        }
+    }
+
     data class Offer(val code: String, val link: String, val deviceName: String, val ip: String, val port: Int, val fingerprint: String)
 
     private val _offer = MutableStateFlow<Offer?>(null)
@@ -61,6 +98,12 @@ class SetupReceiver(
         val srv = embeddedServer(CIO, port = 0, host = "0.0.0.0") {
             routing {
                 post(SetupProtocol.PATH) { handle(call) }
+                // Any other method or path: 404 with the JSON error body, like Apple.
+                route("{...}") {
+                    handle {
+                        call.respondText("""{"ok":false,"error":"bad_request"}""", ContentType.Application.Json, HttpStatusCode.NotFound)
+                    }
+                }
             }
         }
         runCatching { srv.start(wait = false) }.onFailure { Log.w(TAG, "[SETUP] server start failed", it); return false }
@@ -78,6 +121,7 @@ class SetupReceiver(
         multicastLock?.let { l -> runCatching { if (l.isHeld) l.release() } }
         multicastLock = null
         _offer.value = null
+        ownPks.remove(this)
     }
 
     /** New code and key pair (after 3 failures, or a manual refresh). */
@@ -90,10 +134,11 @@ class SetupReceiver(
     }
 
     private fun publish() {
+        ownPks[this] = keys.publicKey
         val lan = ip ?: return
         val name = deviceName()
         _offer.value = Offer(code, SetupProtocol.buildLink(lan, port, code, keys.publicKey, name), name, lan, port, SetupCrypto.keyFingerprint(keys.publicKey))
-        register(name)
+        if (advertise) register(name)
     }
 
     private suspend fun handle(call: ApplicationCall) {
@@ -103,12 +148,18 @@ class SetupReceiver(
             call.respondText("""{"ok":false,"error":"forbidden"}""", ContentType.Application.Json, HttpStatusCode.Forbidden)
             return
         }
-        val len = call.request.headers["Content-Length"]?.toLongOrNull() ?: 0L
-        if (len > MAX_BODY) {
+        val len = call.request.headers["Content-Length"]?.toLongOrNull()
+        if (len != null && len > MAX_BODY) {
             call.respondText("""{"ok":false,"error":"too_large"}""", ContentType.Application.Json, HttpStatusCode.PayloadTooLarge)
             return
         }
-        val body = runCatching { call.receiveText() }.getOrDefault("")
+        // A body without Content-Length (chunked) is read up to the cap, like Apple.
+        val bytes = runCatching { readCapped(call.receiveChannel(), MAX_BODY) }.getOrDefault(ByteArray(0))
+        if (bytes == null) {
+            call.respondText("""{"ok":false,"error":"too_large"}""", ContentType.Application.Json, HttpStatusCode.PayloadTooLarge)
+            return
+        }
+        val body = bytes.toString(Charsets.UTF_8)
         when (val r = synchronized(this) { if (used) null else SetupProtocol.openOnTv(body, keys, code) }) {
             null -> call.respondText("""{"ok":false,"error":"forbidden"}""", ContentType.Application.Json, HttpStatusCode.Forbidden)
             is SetupProtocol.OpenResult.Ok -> {
@@ -168,35 +219,35 @@ class SetupReceiver(
         regListener = null
     }
 
-    /** phone, tablet, or tv for the TXT `kind` key, so senders show the right icon. */
-    private fun deviceKind(): String {
-        val cfg = context.resources.configuration
-        val tv = (cfg.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK) ==
-            android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
-            context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
-        return when {
-            tv -> SetupProtocol.KIND_TV
-            cfg.smallestScreenWidthDp >= 600 -> SetupProtocol.KIND_TABLET
-            else -> SetupProtocol.KIND_PHONE
-        }
-    }
+    private fun deviceKind(): String = setupDeviceKind(context)
+    private fun deviceName(): String = setupDeviceName(context)
+    private fun lanIpv4(): String? = setupLanIpv4()
 
-    private fun deviceName(): String =
-        runCatching { Settings.Global.getString(context.contentResolver, "device_name") }
-            .getOrNull()?.takeIf { it.isNotBlank() } ?: Build.MODEL ?: "Android device"
+}
 
-    private fun lanIpv4(): String? = runCatching {
-        NetworkInterface.getNetworkInterfaces().toList().asSequence()
-            .filter { runCatching { it.isUp && !it.isLoopback && !it.isVirtual && !it.isPointToPoint }.getOrDefault(false) }
-            .sortedBy { if (it.name.startsWith("eth")) 0 else if (it.name.startsWith("wlan")) 1 else 2 }
-            .flatMap { it.inetAddresses.toList() }
-            .filterIsInstance<Inet4Address>()
-            .firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }
-            ?.hostAddress
-    }.getOrNull()
-
-    private companion object {
-        const val TAG = "AerioSetup"
-        const val MAX_BODY = 256L * 1024L
+/** phone, tablet, or tv for the TXT `kind` key, so senders show the right icon. */
+internal fun setupDeviceKind(context: Context): String {
+    val cfg = context.resources.configuration
+    val tv = (cfg.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK) ==
+        android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
+        context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
+    return when {
+        tv -> SetupProtocol.KIND_TV
+        cfg.smallestScreenWidthDp >= 600 -> SetupProtocol.KIND_TABLET
+        else -> SetupProtocol.KIND_PHONE
     }
 }
+
+internal fun setupDeviceName(context: Context): String =
+    runCatching { Settings.Global.getString(context.contentResolver, "device_name") }
+        .getOrNull()?.takeIf { it.isNotBlank() } ?: Build.MODEL ?: "Android device"
+
+internal fun setupLanIpv4(): String? = runCatching {
+    NetworkInterface.getNetworkInterfaces().toList().asSequence()
+        .filter { runCatching { it.isUp && !it.isLoopback && !it.isVirtual && !it.isPointToPoint }.getOrDefault(false) }
+        .sortedBy { if (it.name.startsWith("eth")) 0 else if (it.name.startsWith("wlan")) 1 else 2 }
+        .flatMap { it.inetAddresses.toList() }
+        .filterIsInstance<Inet4Address>()
+        .firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+        ?.hostAddress
+}.getOrNull()

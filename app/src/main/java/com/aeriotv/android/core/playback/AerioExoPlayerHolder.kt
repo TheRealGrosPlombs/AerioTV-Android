@@ -340,6 +340,12 @@ class AerioExoPlayerHolder @Inject constructor(
             p != null && p.playbackState != Player.STATE_IDLE && !_streamUnavailable.value &&
                 (currentChannelId ?: currentChannelIdForRebuild) == id
         }
+        // A walk started by a 503: the 503 leaves the player IDLE on purpose,
+        // so only a channel change or Channel Unavailable ends it.
+        liveFailover.isTuneWanted = { id ->
+            player != null && !_streamUnavailable.value &&
+                (currentChannelId ?: currentChannelIdForRebuild) == id
+        }
     }
 
     /** Learned time-to-first-byte per channel, mirrored in memory so the
@@ -536,7 +542,8 @@ class AerioExoPlayerHolder @Inject constructor(
         val want = (worstGapMs * 3L / 2L + RESUME_GATE_HEADROOM_MS)
             .coerceAtMost(RESUME_GATE_CAP_MS)
         val holdable = (builtMaxBufferMs - 1_000L).coerceAtLeast(0L)
-        return if (holdable > 0L) minOf(want, holdable) else want
+        val target = maxOf(want, repeatHoldTargetMs)
+        return if (holdable > 0L) minOf(target, holdable) else target
     }
 
     /** True when a resume gate may hold this playback: a live direct stream that
@@ -1073,88 +1080,79 @@ class AerioExoPlayerHolder @Inject constructor(
         lastLiveUnderrunAtMs = now
         if (repeat && cooled && inSwitchWindow()) {
             Log.i(TAG, "[RECOVER] suppressed reload during switch window (reason=rejoin $reason)")
-        } else if (repeat && cooled && tryRejoin(now)) return
+        } else if (repeat && cooled) {
+            // Second underrun inside the window (Apple parity, a7cb5d9): the
+            // old rejoin seeked backward into the local window and replayed
+            // video the viewer had already watched. Hold at the playhead
+            // instead until the learned hold-back is buffered, through the
+            // same gate and timeout, and only ever resume forward. Reset the
+            // repeat window so a third underrun goes through the normal gate.
+            lastRejoinAtMs = now
+            lastLiveUnderrunAtMs = 0L
+            val gapTarget = tracer.worstGapMs().coerceAtLeast(0L) * 3L / 2L + RESUME_GATE_HEADROOM_MS
+            repeatHoldTargetMs = minOf(REJOIN_MAX_BACK_MS, maxOf(learnedHoldBackMs().toLong(), gapTarget))
+            Log.i(
+                TAG,
+                "[AVP-NUDGE] repeat stall: holding at the playhead until ${repeatHoldTargetMs} ms buffered " +
+                    "(no backward seek), timeout ${RESUME_GATE_TIMEOUT_MS} ms",
+            )
+            armResumeGate("repeat $reason", skipRateCheck = true)
+            return
+        }
+        repeatHoldTargetMs = 0L
         armResumeGate(reason)
     }
 
-    /**
-     * Rejoin the feed behind the live edge.
-     *
-     * Dispatcharr live is a PROGRESSIVE MPEG-TS source: ExoPlayer keeps no back
-     * buffer on it (DefaultLoadControl's backBufferDurationMs is 0 and nothing
-     * here raises it), so there is NOTHING behind the playhead in the player
-     * itself and a plain seek back is impossible. The only real local window is
-     * the Live Rewind timeshift buffer, which the live tee mirrors whenever a
-     * rewind session is rolling on a raw-TS channel. When that window exists we
-     * enter it [seekBack] behind its head; when it does not (no rewind session,
-     * or an HLS/DASH live channel the tee cannot mirror) the rejoin degrades to
-     * a re-tune through the normal tune path, which applies the learned
-     * hold-back as the start gate immediately.
-     *
-     * Returns true when a rejoin was performed.
-     */
-    private fun tryRejoin(now: Long): Boolean {
-        val url = lastPlayUrl ?: return false
-        // A gate armed by an earlier underrun must not keep holding through the
-        // rejoin; the point of the rejoin is to resume immediately.
-        releaseResumeGate("rejoin")
-        val learned = learnedHoldBackMs().toLong()
-        val want = maxOf(learned, REJOIN_MIN_BACK_MS)
-        val window = rewindWindow()
-        val headWallMs = window?.get(1) ?: 0L
-        val windowMs = if (window == null) 0L else (window[1] - window[0]).coerceAtLeast(0L)
-        val usable = (windowMs - REJOIN_WINDOW_MARGIN_MS).coerceAtLeast(0L)
-        // Audio-only hold-back may reach 32 s (tickAudioOnlyBurst).
-        val maxBack = if (_audioOnly.value) AUDIO_ONLY_HOLDBACK_MAX_MS.toLong() else REJOIN_MAX_BACK_MS
-        val back = minOf(want, usable, maxBack)
-        if (back >= REJOIN_MIN_BACK_MS && headWallMs > 0L) {
-            // Never outside the window: back is already capped at the window
-            // minus its 1 s margin, so the target is at or after the tail.
-            val target = headWallMs - back
-            Log.i(
-                TAG,
-                "[HOLDBACK] rejoin: seeking back $back ms into the local window " +
-                    "(learned $learned ms, window $windowMs ms)",
-            )
-            if (playTimeshift(target)) {
-                lastRejoinAtMs = now
-                lastLiveUnderrunAtMs = 0L
-                return true
-            }
-            Log.i(TAG, "[HOLDBACK] rejoin: local window entry failed, re-tuning instead")
-        }
-        // No window behind the playhead: re-tune, which rebuilds the LoadControl
-        // with the learned hold-back as the start gate before the first frame.
-        Log.i(
-            TAG,
-            "[HOLDBACK] rejoin: no local window behind the playhead " +
-                "(window $windowMs ms), re-tuning with hold-back $learned ms",
-        )
-        lastRejoinAtMs = now
-        lastLiveUnderrunAtMs = 0L
-        playUrl(url, lastPlayTitle, lastPlaySubtitle, lastPlayArtworkUri)
-        return true
-    }
+    /** Deeper gate target for a repeat-stall hold, or 0 for the normal gate. */
+    private var repeatHoldTargetMs = 0L
 
     /** Arm (or re-arm) the gate. Safe to call repeatedly: an already-held gate
      *  simply keeps holding, and its target is re-read every watchdog tick so a
      *  hold-back learned during the hold raises the bar it must clear. */
-    private fun armResumeGate(reason: String) {
+    private fun armResumeGate(reason: String, skipRateCheck: Boolean = false) {
         if (resumeGateActive) return
         if (!resumeGateEligible()) return
         val p = player ?: return
+        if (inSwitchWindow()) {
+            // The next switch drops whatever this hold would release onto
+            // (ResumeGatePolicy switch window rule). Defer one full hold to
+            // the moment the window closes.
+            resumeGatePeakTargetMs = ResumeGatePolicy.effectiveTarget(resumeGateTargetMs(), resumeGatePeakTargetMs)
+            if (!postSwitchHoldPending) {
+                Log.i(
+                    TAG,
+                    "[HOLDBACK] resume gate deferred ch=$currentChannelId reason=$reason: switch window open " +
+                        "for up to ${switchWindow.closesByMs() - SystemClock.elapsedRealtime()}ms; one hold to " +
+                        "${resumeGatePeakTargetMs}ms when it closes",
+                )
+            }
+            postSwitchHoldPending = true
+            return
+        }
         // A feed gaining media time slower than the wall clock is starved
         // upstream, not bursty: there is no burst coming to refill the cushion,
         // so a gate would just sit there until the fuse blows.
+        // The repeat-stall path used to skip this check (skipRateCheck), and
+        // held 15.5 s on a 0.68x feed (Streamer, 2026-11-07). It now goes
+        // through the same check; the flag only tags the log line.
         val ratio = tracer.feedMediaRatio()
-        if (ratio != null && ratio < HOLDBACK_MEDIA_RATIO_MIN) {
-            Log.i(TAG, "[HOLDBACK] resume gate skipped: upstream rate ${"%.2f".format(ratio)}")
+        val target = ResumeGatePolicy.effectiveTarget(resumeGateTargetMs(), resumeGatePeakTargetMs)
+        val ahead = bufferedAheadMs(p)
+        if (ratio != null && ratio < ResumeGatePolicy.MEDIA_RATIO_MIN && target > 0L && ahead < target) {
+            resumeGatePeakTargetMs = 0L
+            Log.i(
+                TAG,
+                "[HOLDBACK] resume gate skipped: upstream rate ${"%.2f".format(ratio)} " +
+                    "below ${ResumeGatePolicy.MEDIA_RATIO_MIN} (${if (skipRateCheck) "repeat" else "first"} stall, $reason)",
+            )
             return
         }
-        val target = resumeGateTargetMs()
-        val ahead = bufferedAheadMs(p)
-        if (target <= 0L || ahead >= target) return
+        if (!ResumeGatePolicy.shouldArm(ahead, target, ratio, repeat = skipRateCheck)) {
+            resumeGatePeakTargetMs = 0L
+            return
+        }
         resumeGateActive = true
+        resumeGatePeakTargetMs = target
         resumeGateArmedAtMs = SystemClock.elapsedRealtime()
         resumeGateLoggedTargetMs = target
         Log.i(
@@ -1168,9 +1166,28 @@ class AerioExoPlayerHolder @Inject constructor(
         p.playWhenReady = false
     }
 
+    /** A running hold met a switch start: keep holding (ResumeGatePolicy
+     *  switch window rule) instead of releasing onto a buffer the switch is
+     *  about to drop. Release then waits for the window to close and the
+     *  target to be met, bounded by the hard timeout from the original arm. */
+    private fun extendResumeGateForSwitch(reason: String) {
+        if (!resumeGateActive) return
+        Log.i(
+            TAG,
+            "[HOLDBACK] resume gate extended ch=$currentChannelId: $reason; holding until the switch " +
+                "window closes and ${resumeGatePeakTargetMs}ms is buffered " +
+                "(held ${SystemClock.elapsedRealtime() - resumeGateArmedAtMs}ms of ${RESUME_GATE_TIMEOUT_MS}ms)",
+        )
+        player?.playWhenReady = false
+    }
+
     /** Release the gate and let playback run. */
     private fun releaseResumeGate(reason: String) {
-        if (!resumeGateActive) return
+        postSwitchHoldPending = false
+        if (!resumeGateActive) {
+            resumeGatePeakTargetMs = 0L
+            return
+        }
         val p = player
         Log.i(TAG, "[HOLDBACK] resume gate released ch=$currentChannelId: $reason")
         // Flag stays true across the assignment so onPlayWhenReadyChanged still
@@ -1179,6 +1196,8 @@ class AerioExoPlayerHolder @Inject constructor(
         resumeGateActive = false
         resumeGateArmedAtMs = 0L
         resumeGateLoggedTargetMs = 0L
+        resumeGatePeakTargetMs = 0L
+        repeatHoldTargetMs = 0L
     }
 
     /** Buffered media ahead of the playhead, the quantity the gate measures. */
@@ -1190,12 +1209,27 @@ class AerioExoPlayerHolder @Inject constructor(
 
     /** Drive the armed gate from the 1 s watchdog poll. */
     private fun tickResumeGate(p: ExoPlayer, now: Long) {
-        if (!resumeGateActive) return
+        val windowOpen = inSwitchWindow()
+        if (!resumeGateActive) {
+            if (postSwitchHoldPending && windowOpen) {
+                resumeGatePeakTargetMs = ResumeGatePolicy.effectiveTarget(resumeGateTargetMs(), resumeGatePeakTargetMs)
+            } else if (ResumeGatePolicy.shouldArmAfterSwitch(postSwitchHoldPending, windowOpen, resumeGateActive)) {
+                postSwitchHoldPending = false
+                if (resumeGateEligible()) {
+                    Log.i(TAG, "[HOLDBACK] switch window closed ch=$currentChannelId; arming the deferred hold")
+                    armResumeGate("post-switch")
+                } else {
+                    resumeGatePeakTargetMs = 0L
+                }
+            }
+            return
+        }
         if (!resumeGateEligible()) {
             releaseResumeGate("session changed")
             return
         }
-        val target = resumeGateTargetMs()
+        val target = ResumeGatePolicy.effectiveTarget(resumeGateTargetMs(), resumeGatePeakTargetMs)
+        resumeGatePeakTargetMs = target
         if (target > resumeGateLoggedTargetMs) {
             Log.i(
                 TAG,
@@ -1204,16 +1238,49 @@ class AerioExoPlayerHolder @Inject constructor(
             )
             resumeGateLoggedTargetMs = target
         }
+        checkResumeGateRelease(p, now, target)
+    }
+
+    /** Release the gate the moment the policy says so: target reached, feed
+     *  starved, or hard timeout. Runs on every 1 s watchdog tick, which is not
+     *  gated by the switch window, so a hold also ends mid-switch. */
+    private fun checkResumeGateRelease(
+        p: ExoPlayer,
+        now: Long,
+        target: Long = ResumeGatePolicy.effectiveTarget(resumeGateTargetMs(), resumeGatePeakTargetMs),
+    ) {
+        if (!resumeGateActive) return
         val ahead = bufferedAheadMs(p)
         val heldMs = now - resumeGateArmedAtMs
-        when {
-            ahead >= target -> releaseResumeGate("buffered ${ahead}ms >= target ${target}ms after ${heldMs}ms")
-            heldMs >= RESUME_GATE_TIMEOUT_MS ->
+        val ratio = tracer.feedMediaRatio()
+        when (ResumeGatePolicy.releaseOnTick(
+            ahead, target, ratio, heldMs, RESUME_GATE_TIMEOUT_MS, inSwitchWindow = inSwitchWindow(),
+        )) {
+            ResumeGatePolicy.Release.TARGET_REACHED ->
+                releaseResumeGate("buffered ${ahead}ms >= target ${target}ms after ${heldMs}ms")
+            ResumeGatePolicy.Release.FEED_STARVED ->
+                releaseResumeGate(
+                    "upstream rate ${"%.2f".format(ratio)} below ${ResumeGatePolicy.MEDIA_RATIO_MIN} " +
+                        "after ${heldMs}ms (${ahead}ms of ${target}ms); a starved feed cannot refill, resuming",
+                )
+            ResumeGatePolicy.Release.TIMEOUT ->
                 releaseResumeGate(
                     "hard timeout ${RESUME_GATE_TIMEOUT_MS}ms reached with only ${ahead}ms " +
                         "of ${target}ms buffered; resuming anyway",
                 )
+            null -> Unit
         }
+    }
+
+    /** Drop the gate without touching playWhenReady (viewer pause). */
+    private fun clearResumeGateSilently() {
+        Log.i(TAG, "[HOLDBACK] resume gate cleared: viewer pause ch=$currentChannelId")
+        resumeGateActive = false
+        resumeGateArmedAtMs = 0L
+        resumeGateLoggedTargetMs = 0L
+        resumeGatePeakTargetMs = 0L
+        postSwitchHoldPending = false
+        repeatHoldTargetMs = 0L
     }
 
     private val watchdogScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
@@ -1246,6 +1313,11 @@ class AerioExoPlayerHolder @Inject constructor(
     private var resumeGateArmedAtMs = 0L
     /** Last target logged, so a rising target logs once instead of every tick. */
     private var resumeGateLoggedTargetMs = 0L
+    /** Highest target seen for the running or deferred hold; never shrinks
+     *  until the hold ends (ResumeGatePolicy switch window rule). */
+    private var resumeGatePeakTargetMs = 0L
+    /** A hold was wanted inside a switch window; arm it once the window closes. */
+    private var postSwitchHoldPending = false
     /** maxBufferMs the live LoadControl was built with. The gate can never wait
      *  for more media than the load control is willing to hold, so the target is
      *  clamped to just under it (a raised hold-back past this bound only takes
@@ -1369,9 +1441,36 @@ class AerioExoPlayerHolder @Inject constructor(
      *  stream_limit before the server notices the old socket close, stops the
      *  channel and restarts it on the default stream. So only a player error
      *  (or the follow-poller's confirmed dead session) may reopen in it. */
-    @Volatile private var switchWindowUntilMs = 0L
+    private val switchWindow = ResumeGatePolicy.SwitchWindow()
+    /** Last position seen by [noteSwitchWindowTick]; -1 = none. */
+    private var switchWindowLastPosMs = -1L
 
-    private fun inSwitchWindow(): Boolean = SystemClock.elapsedRealtime() < switchWindowUntilMs
+    private fun inSwitchWindow(): Boolean = switchWindow.isOpen(SystemClock.elapsedRealtime())
+
+    /** Opens or re-arms the switch window (ResumeGatePolicy.SwitchWindow).
+     *  [boundaryMs] is the buffered end now, so the old buffer playing out is
+     *  not taken as the new source's first frame; null when the player is
+     *  being re-prepared onto a new timeline. */
+    private fun openSwitchWindow(nowMs: Long, boundaryMs: Long?, why: String) {
+        val opened = switchWindow.noteSwitch(nowMs, boundaryMs, resetBoundary = boundaryMs == null)
+        switchWindowLastPosMs = -1L
+        if (opened) Log.i(TAG, "[SWITCH] switch window opened ($why, boundary ${boundaryMs ?: "none"}ms)")
+    }
+
+    /** Watchdog tick: records the new source's first rendered frame. */
+    private fun noteSwitchWindowTick(p: ExoPlayer, nowMs: Long) {
+        if (switchWindow.lastSwitchAtMs == null) return
+        val pos = p.currentPosition
+        val advanced = switchWindowLastPosMs >= 0L && pos > switchWindowLastPosMs && p.isPlaying
+        switchWindowLastPosMs = pos
+        if (switchWindow.noteTick(nowMs, pos, advanced)) {
+            Log.i(
+                TAG,
+                "[SWITCH] new source first frame at ${pos}ms +${nowMs - (switchWindow.lastSwitchAtMs ?: nowMs)}ms " +
+                    "after the last switch; window closes in ${ResumeGatePolicy.SWITCH_SETTLE_AFTER_FIRST_FRAME_MS}ms",
+            )
+        }
+    }
 
     /** Wrap a freshly built live source for [followStreamSwitch]. Non raw-TS
      *  sources pass through untouched. */
@@ -1540,7 +1639,7 @@ class AerioExoPlayerHolder @Inject constructor(
         // new upstream, so there is no old buffer to drop.
         if (isFollowUnsafe()) {
             Log.i(TAG, "[SWITCH] player recovering (state=${p.playbackState}, quick retry pending=${stoppingRetryJob?.isActive == true}); no kept-connection skip")
-            switchWindowUntilMs = SystemClock.elapsedRealtime() + SWITCH_WINDOW_MS
+            openSwitchWindow(SystemClock.elapsedRealtime(), null, "follow while recovering")
             return@withContext true
         }
         // A known codec type change never rides the kept connection: the
@@ -1556,7 +1655,7 @@ class AerioExoPlayerHolder @Inject constructor(
         val startPos = p.currentPosition
         val startBuffered = p.bufferedPosition
         Log.i(TAG, "[SWITCH] kept connection (buffered ahead ${startBuffered - startPos}ms at switch)")
-        switchWindowUntilMs = startAt + SWITCH_WINDOW_MS
+        openSwitchWindow(startAt, startBuffered, "follow")
         // Drop the old stream's buffered samples as soon as new data is queued,
         // instead of playing them out. Any failure leaves the old buffer to play.
         val src = switchSkipSource
@@ -1592,7 +1691,7 @@ class AerioExoPlayerHolder @Inject constructor(
                     // Dispatcharr is still connecting the new upstream and fails
                     // over (or ends the session) on its own; keep the window open
                     // so no silence heal reopens the channel meanwhile.
-                    switchWindowUntilMs = now + SWITCH_WINDOW_MS
+                    openSwitchWindow(now, pl.bufferedPosition, "no progress on new upstream")
                     // Bytes are arriving, so the new upstream IS flowing; the
                     // extractor just cannot use them (changed PIDs, foreign
                     // timeline). Re-prime the extractor chain once.
@@ -1677,8 +1776,8 @@ class AerioExoPlayerHolder @Inject constructor(
                 )
                 switchJumpGraceUntilMs = SystemClock.elapsedRealtime() + SWITCH_JUMP_GRACE_MS
                 holdAudioForFirstVideoFrame()
-                // Resume on what is loaded; never hold for a full gate here.
-                releaseResumeGate("stream switch jump")
+                // A running hold rides through the switch window (ResumeGatePolicy).
+                extendResumeGateForSwitch("stream switch jump")
                 lastPositionAdvanceAtMs = SystemClock.elapsedRealtime()
             }
             SwitchSkipMediaSource.Result.AlreadyPast ->
@@ -1728,6 +1827,13 @@ class AerioExoPlayerHolder @Inject constructor(
     // on) -- if nothing arrived by then the whole channel is dead.
     private val liveNoDataStartupThresholdMs = 50_000L
     private val liveReadTimeoutMs = 55_000
+    /** Read timeout for the CURRENT live tune's ingest: [liveReadTimeoutMs], or
+     *  [LiveStreamFailover.WALK_INGEST_TIMEOUT_MS] when the tune can walk
+     *  member streams (Apple parity 5267c55). Read per call by the live
+     *  client's interceptor. */
+    @Volatile private var liveIngestReadTimeoutMs = liveReadTimeoutMs
+    /** True while the current live tune can walk member streams. */
+    @Volatile private var liveTuneCanWalk = false
     private var noDataHealAttempts = 0
     /** Same-url retries already spent on a "Channel is stopping" 503 this tune.
      *  Reset by [resetWatchdogStateForNewStream] like every other heal budget. */
@@ -3269,9 +3375,9 @@ class AerioExoPlayerHolder @Inject constructor(
             val startAt = SystemClock.elapsedRealtime()
             switchWatchJob?.cancel()
             switchWatchJob = null
-            releaseResumeGate("server-side switch (reason=$reason); re-priming from zero")
+            extendResumeGateForSwitch("server-side switch (reason=$reason)")
             lastBufferAdvanceAtMs = startAt
-            switchWindowUntilMs = startAt + SWITCH_WINDOW_MS
+            openSwitchWindow(startAt, p.bufferedPosition, "server-side switch")
             val startPos = p.currentPosition
             serverSwitchWatchJob?.cancel()
             serverSwitchWatchJob = watchdogScope.launch {
@@ -3292,7 +3398,7 @@ class AerioExoPlayerHolder @Inject constructor(
                                 "[SWITCH] no progress ${now - startAt}ms after server-side switch " +
                                     "while bytes arrive (last byte ${byteGapMs}ms ago); re-priming same url",
                             )
-                            switchWindowUntilMs = 0L
+                            switchWindow.close()
                             reprimeSameUrl("server-side switch, no samples", rejoinNearLive = true)
                         }
                         return@launch
@@ -3337,7 +3443,7 @@ class AerioExoPlayerHolder @Inject constructor(
         serverSwitchWatchJob?.cancel()
         serverSwitchWatchJob = null
         // Keep the stall and silence nets quiet while the player is stopped.
-        switchWindowUntilMs = now + SWITCH_WINDOW_MS
+        openSwitchWindow(now, null, "codec rebuild")
         val inBuffer = isTimeshifting && !isAdoptedLive
         val reenterWall = if (inBuffer) {
             currentRewindWallMs()?.let { it + (p.bufferedPosition - p.currentPosition).coerceAtLeast(0L) + 500L }
@@ -4081,6 +4187,12 @@ class AerioExoPlayerHolder @Inject constructor(
             Log.i(TAG, "[CODEC] releasing previous decoders before tune ch=$effectiveChannelId")
             p.stop()
         }
+        liveTuneCanWalk = kind == "live" && liveFailover.canWalk(effectiveChannelId)
+        liveIngestReadTimeoutMs =
+            if (liveTuneCanWalk) LiveStreamFailover.WALK_INGEST_TIMEOUT_MS.toInt() else liveReadTimeoutMs
+        if (liveTuneCanWalk) {
+            Log.i(TAG, "[FAILOVER] ingest timeout ${liveIngestReadTimeoutMs}ms (walk-capable) ch=$effectiveChannelId")
+        }
         p.setMediaSource(source)
         retireLiveCalls(p, staleCalls)
         p.prepare()
@@ -4341,6 +4453,17 @@ class AerioExoPlayerHolder @Inject constructor(
         OkHttpClient.Builder()
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(liveReadTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            // A second open to a channel another player still holds waits up
+            // to 3 s for that connection to go ([SINGLE-CONN]).
+            .addInterceptor(LiveConnectionRegistry.interceptor)
+            // A tune that can walk member streams keeps its ingest open for
+            // the whole walk, not the 55 s floor.
+            .addInterceptor { chain ->
+                val ms = liveIngestReadTimeoutMs
+                if (ms == liveReadTimeoutMs) chain.proceed(chain.request())
+                else chain.withReadTimeout(ms, TimeUnit.MILLISECONDS).proceed(chain.request())
+            }
+            .eventListener(LiveConnectionRegistry.eventListener)
             .followRedirects(true)
             .followSslRedirects(true)
             .addNetworkInterceptor(ForceHls.redirectTokenInterceptor)
@@ -4430,10 +4553,29 @@ class AerioExoPlayerHolder @Inject constructor(
     }
 
     fun setPaused(paused: Boolean) {
+        // A viewer pause during a gate or audio-only hold ends the hold
+        // silently, so the hold's release can never undo the viewer's pause.
+        if (paused) {
+            if (resumeGateActive) clearResumeGateSilently()
+            if (audioOnlyHoldActive) endAudioOnlyHold("viewer pause", resume = false)
+        }
         player?.playWhenReady = !paused
     }
 
-    fun isPaused(): Boolean = player?.playWhenReady?.not() ?: true
+    /** Paused as the viewer sees it: a resume gate or audio-only hold is a
+     *  buffering wait, not a pause, so it reads as playing (wantsToPlay). */
+    fun isPaused(): Boolean = !wantsToPlay()
+
+    /** True when the viewer wants playback running: playWhenReady, or a hold
+     *  that drops playWhenReady only to fill the buffer. The chrome and the
+     *  media session read this so a hold shows buffering, never Play. */
+    fun wantsToPlay(): Boolean {
+        val p = player ?: return false
+        return ResumeGatePolicy.wantsToPlay(p.playWhenReady, resumeGateActive, audioOnlyHoldActive)
+    }
+
+    /** True while a hold (resume gate or audio-only) is dropping playWhenReady. */
+    fun isHoldingForBuffer(): Boolean = player != null && (resumeGateActive || audioOnlyHoldActive)
 
     /**
      * Enable / disable the video track on the shared player. Android Auto plays
@@ -4639,6 +4781,7 @@ class AerioExoPlayerHolder @Inject constructor(
                 // Live resume gate: runs before every heal below, because while it
                 // holds, playWhenReady is false and the stale-position check
                 // deliberately skips the stream.
+                noteSwitchWindowTick(p, now)
                 tickResumeGate(p, now)
                 tickAudioOnlyBurst(now)
                 if (audioOnlyHoldActive) tickAudioOnlyHold(p, now)
@@ -4660,8 +4803,14 @@ class AerioExoPlayerHolder @Inject constructor(
                 // over to a working one server-side); VOD/other keep the tight net.
                 val coldStartUrl = lastPlayUrl
                 val coldStartIsLive = coldStartUrl != null && isRawTsUrl(coldStartUrl)
-                val coldStartCeilingMs =
-                    if (coldStartIsLive) liveNoDataStartupThresholdMs else noDataStartupThresholdMs
+                // A walk-capable tune: the failover walk owns the silence and
+                // ends in Channel Unavailable itself when every stream is
+                // tried, so the net only bounds a walk that never finished.
+                val coldStartCeilingMs = when {
+                    coldStartIsLive && liveTuneCanWalk -> LiveStreamFailover.WALK_INGEST_TIMEOUT_MS
+                    coldStartIsLive -> liveNoDataStartupThresholdMs
+                    else -> noDataStartupThresholdMs
+                }
                 // Bytes flowing but nothing decoded: a local decoder fault, not
                 // a dead stream (Streamer 2026-11-01 18:20, 47 MB delivered
                 // while the old net said "no bytes" and walked every stream).
@@ -5065,6 +5214,9 @@ class AerioExoPlayerHolder @Inject constructor(
     // newer session elsewhere. Never on a guess.
     /** Clean ends in the current run: 1 = the first (immediate reconnect). */
     private var cleanEndStreak = 0
+    /** Clean ends in a row whose session delivered under
+     *  [StreamEndVerifier.EMPTY_SESSION_BYTES]. */
+    private var cleanEndEmptyRun = 0
     /** When the reconnect after a clean end opened; 0 when none is pending. */
     private var cleanEndReconnectAtMs = 0L
     /** The scheduled reconnect (verification + backoff), if one is waiting. */
@@ -5076,6 +5228,7 @@ class AerioExoPlayerHolder @Inject constructor(
     /** Channel change, Retry, teardown: forget the streak and any wait. */
     private fun resetCleanEndBudget() {
         cleanEndStreak = 0
+        cleanEndEmptyRun = 0
         cleanEndReconnectAtMs = 0L
         cleanEndJob?.cancel()
         cleanEndJob = null
@@ -5103,8 +5256,24 @@ class AerioExoPlayerHolder @Inject constructor(
         if (source != "ENDED" && cleanEndStreak == 0) return false
         val now = SystemClock.elapsedRealtime()
         val sinceReconnect = now - cleanEndReconnectAtMs
+        // Only a session that delivered data counts as healthy playback: a
+        // server that answers and closes after a few hundred bytes must not
+        // restart the ladder every 60 s (Apple parity 890f521).
+        val sessionBytes = tracer.feedSinceTune().first
+        val delivered = sessionBytes >= StreamEndVerifier.EMPTY_SESSION_BYTES
+        if (delivered) cleanEndEmptyRun = 0 else cleanEndEmptyRun += 1
+        if (cleanEndEmptyRun >= StreamEndVerifier.EMPTY_ENDS_LIMIT) {
+            Log.w(
+                TAG,
+                "[RECONNECT] upstream closed the live stream after $sessionBytes B; " +
+                    "$cleanEndEmptyRun empty sessions in a row, stopping reconnects ch=$currentChannelId",
+            )
+            stopForVerifiedStreamEnd(url, "$cleanEndEmptyRun consecutive empty sessions")
+            return true
+        }
         cleanEndStreak = if (
-            cleanEndReconnectAtMs > 0L && sinceReconnect < StreamEndVerifier.HEALTHY_RESET_MS
+            !delivered ||
+            (cleanEndReconnectAtMs > 0L && sinceReconnect < StreamEndVerifier.HEALTHY_RESET_MS)
         ) {
             cleanEndStreak + 1
         } else {
@@ -5124,7 +5293,7 @@ class AerioExoPlayerHolder @Inject constructor(
         Log.w(
             TAG,
             "[RECOVER] clean end ($source) #$streak ch=$currentChannelId; " +
-                "reconnecting in ${backoffMs}ms",
+                "reconnecting in ${backoffMs}ms (session $sessionBytes B, empty in a row $cleanEndEmptyRun)",
         )
         tracer.recover("clean end ($source) #$streak; reconnect in ${backoffMs}ms")
         // The stream is gone and we are waiting; say so instead of freezing on
@@ -5169,10 +5338,10 @@ class AerioExoPlayerHolder @Inject constructor(
 
     /** Verified boot: this account is at its stream limit and a newer session
      *  elsewhere took the slot. Stop everything until the user presses Retry. */
-    private fun stopForVerifiedStreamEnd(url: String) {
+    private fun stopForVerifiedStreamEnd(url: String, reason: String = "verified at the stream limit") {
         if (_connectionLimit.value != null) return
-        Log.w(TAG, "[RECOVER] stream end VERIFIED at the stream limit ch=$currentChannelId; stopping, waiting for Retry")
-        tracer.recover("stream end verified at the stream limit; stopping")
+        Log.w(TAG, "[RECOVER] stream end ($reason) ch=$currentChannelId; stopping, waiting for Retry")
+        tracer.recover("stream end ($reason); stopping")
         cleanEndJob = null
         resetCleanEndBudget()
         stoppingRetryJob?.cancel()
@@ -5700,8 +5869,9 @@ class AerioExoPlayerHolder @Inject constructor(
         private const val SWITCH_AUDIO_HOLD_MS = 3_000L
         private const val SWITCH_AUDIO_HOLD_POLL_MS = 100L
         /** After a switch follow, only a player error or a confirmed dead
-         *  session may reopen the channel. */
-        private const val SWITCH_WINDOW_MS = 30_000L
+         *  session may reopen the channel. The resume gate's switch window
+         *  closes earlier, on the new source's first frame (ResumeGatePolicy). */
+        private const val SWITCH_WINDOW_MS = ResumeGatePolicy.SWITCH_WINDOW_CAP_MS
         /** Raw-TS live ingest silence required (with an empty buffer) before
          *  the watchdog reopens the same channel. */
         private const val LIVE_INGEST_RELOAD_SILENCE_MS = 25_000L
@@ -5775,16 +5945,11 @@ class AerioExoPlayerHolder @Inject constructor(
          *  would silently clamp a 12 s gate to 9.4 s). */
         private const val LIVE_MAX_BUFFER_FLOOR_MS = 14_000
         /** Two underruns inside this window mean the gate is not winning on this
-         *  feed, so the next recovery rejoins behind the live edge instead. */
+         *  feed, so the next recovery holds deeper at the playhead instead. */
         private const val REPEAT_STALL_WINDOW_MS = 60_000L
-        /** Minimum spacing between rejoins: a rejoin costs a re-prime or a jump
-         *  behind live, so at most one per 3 minutes. */
+        /** Minimum spacing between repeat-stall holds: at most one per 3 minutes. */
         private const val REJOIN_COOLDOWN_MS = 180_000L
-        /** Floor on the rejoin seek-back: less than this lands back inside the
-         *  same delivery gap. */
-        private const val REJOIN_MIN_BACK_MS = 8_000L
-        /** Ceiling on the rejoin seek-back: past this the user is watching
-         *  meaningfully old live. */
+        /** Ceiling on the repeat-stall hold target. */
         private const val REJOIN_MAX_BACK_MS = 18_000L
         /** Safety margin kept off the tail of the local window so a rejoin never
          *  seeks to or past the oldest byte retained. */

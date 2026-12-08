@@ -312,6 +312,10 @@ fun RemoteControlSettingsScreen(
 
     Column(modifier = Modifier.fillMaxSize()) {
         SettingsDetailTopBar(title = "Remote Control", onBack = onBack)
+    val friendlyName by viewModel.friendlyDeviceName.collectAsStateWithLifecycle(
+        initialValue = "Living Room TV",
+    )
+
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
             Column(
                 modifier = Modifier
@@ -321,6 +325,29 @@ fun RemoteControlSettingsScreen(
                     .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = LocalTabBarBottomInset.current),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
+                // MARK: Device Friendly Name & Remote Control API
+                SettingsSection(
+                    header = "Friendly Device Name",
+                    footer = "Controls how this TV appears to controlling apps and REST API clients on the network. Select a room name to identify this instance.",
+                ) {
+                    val presets = listOf(
+                        "Living Room TV",
+                        "Bedroom TV",
+                        "Master Bedroom",
+                        "Home Theater",
+                        "Basement Den",
+                        "Kitchen TV",
+                        "Office TV",
+                    )
+                    presets.forEach { preset ->
+                        SettingsSelectionRow(
+                            label = preset,
+                            selected = friendlyName == preset,
+                            onClick = { viewModel.setFriendlyDeviceName(preset) },
+                        )
+                    }
+                }
+
                 SettingsSection(header = "On-Screen Hints") {
                     SettingsToggleRow(
                         title = "Show Remote Hints",

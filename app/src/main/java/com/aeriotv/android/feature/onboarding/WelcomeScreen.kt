@@ -92,7 +92,12 @@ fun WelcomeScreen(
 ) {
     val config = LocalConfiguration.current
     val isTv = com.aeriotv.android.feature.livetv.rememberLiveTvFormFactor().isTv
-    val twoColumn = !isTv && config.screenWidthDp >= 720 && config.screenHeightDp < 720
+    // Two columns whenever a wide window is wider than tall, as on iPad
+    // (WelcomeView.swift: width > height). The old height < 720 test missed
+    // the 8 inch tablet in landscape (w1108dp h727dp, edge to edge): it fell
+    // to the single column, whose fixed-height layout collapsed the logo and
+    // clipped the Skip footnote under the gesture bar.
+    val twoColumn = !isTv && config.screenWidthDp >= 720 && config.screenWidthDp > config.screenHeightDp
     val content = WelcomeContent(
         isTv = isTv,
         onConnectServer = onConnectServer,
@@ -206,7 +211,9 @@ private fun WelcomeTv(c: WelcomeContent) {
             Spacer(Modifier.height(4.dp))
             SyncSection(
                 c,
-                sideBySide = true,
+                // Stacked full width like the Apple TV: side by side truncated
+                // the titles and squeezed the body to four lines at 1080p.
+                sideBySide = false,
                 skipLine = "Look around first. You can connect a server any time from Settings.",
                 skipCentered = false,
             )
