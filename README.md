@@ -10,6 +10,8 @@ AerioTV for Android is a native IPTV streaming app for Android phones, tablets, 
 
 ## This branch: `remote` vs `main`
 
+> **AI-assisted:** The changes described in this section — the 0.5.14 app work and the web remote companion — were made with the help of an AI coding assistant.
+
 This branch carries the **AerioTV Remote** work on top of `main`. It is version **0.5.14** (versionCode 72); `main` is 0.5.13 (69). It adds a set of app features plus a separate browser-based remote-control companion that lives alongside the Android project.
 
 ### App changes since `main`
