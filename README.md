@@ -8,6 +8,42 @@ AerioTV for Android is a native IPTV streaming app for Android phones, tablets, 
 **Sideload**
 - Download the latest `.apk` from [Releases](https://github.com/jonzey231/AerioTV-Android/releases) and install it (enable install from unknown sources for your browser or file manager, or run `adb install`). The sideload build is occasionally ahead of the Play track.
 
+## This branch: `remote` vs `main`
+
+This branch carries the **AerioTV Remote** work on top of `main`. It is version **0.5.14** (versionCode 72); `main` is 0.5.13 (69). It adds a set of app features plus a separate browser-based remote-control companion that lives alongside the Android project.
+
+### App changes since `main`
+
+- **Profiles** — Dispatcharr playlists can define one Dispatcharr user per profile, with Admin, Standard, and Child roles, optional PINs, and a launch picker.
+- **Dispatcharr Sync** — settings, favorites, Watchlist, and watch progress sync to the Dispatcharr account. After an update the app offers the sync once, and it asks before re-uploading a missing record.
+- **Set up another device** — any phone, tablet, or TV on the same network can receive a setup from another device, or sign in by scanning a Dispatcharr user QR code.
+- **Program search** — search lists matching programs from the whole loaded guide, with full-size program cards and a Record action.
+- **Custom color theme** — build a whole theme from a single Theme Color; True Black joins Mode, and the Light preset is now named Slate.
+- **Player** — Playback Speed for movies, episodes, recordings, and Catch-Up; pausing a live channel keeps the controls up until you resume.
+- **Fixes** — live playback rides out server-side stream switches, the cached guide paints faster at launch, the background guide refresh is much lighter, and playlist edits keep watch progress.
+
+Under the hood this branch also adds EPG day-diff/history windows, a live-connection registry with resume gating and 503/failover policies, `SetupDuplicateMatch` / `UserQrHandoff` / `SignInNonce` for cross-device setup and QR sign-in, Dispatcharr-sync upgrade offers, a rewind storage policy, and per-color theme helpers — each with matching unit tests.
+
+### Web remote companion (new)
+
+Alongside the Android project, the repository root now hosts a small browser-based remote control: an Express server (`server.ts`) and a React/Vite client (`src/`). The server keeps device and channel state in memory and exposes a REST + Server-Sent Events API so a browser or home-automation tool can rename devices, pick channels, and drive playback and D-pad navigation. It is a development companion and is not required to use the app.
+
+API surface (see `GET /api/docs` on the running server):
+
+- `GET /api/devices`, `GET /api/device`, `POST /api/device/name`
+- `GET /api/channels`
+- `POST /api/control/channel` (alias `/api/control/stream`), `POST /api/control/playback`, `POST /api/control/navigation`
+- `GET /api/control/logs`, `GET /api/control/events` (SSE live updates)
+
+Run it from the repository root:
+
+```
+npm install
+npm run dev        # serves http://localhost:3000 (PORT to override)
+```
+
+Copy `.env.example` to `.env` to set `GEMINI_API_KEY` / `APP_URL` if you wire up the optional AI features; neither is needed for the control API.
+
 ## The AerioTV Family
 
 | App | Devices | Repository |
@@ -459,6 +495,14 @@ app/src/main/java/com/aeriotv/android/
         reminders/  watchprogress/  whatsnew/  playlist/  main/
     ui/
         adaptive/  scale/  theme/  tv/  textfield/
+```
+
+On the `remote` branch the repository root also carries the web remote companion:
+
+```
+server.ts              Express server + control API (REST + SSE)
+src/                   React/Vite client (App.tsx, components/, data/, types.ts)
+index.html  package.json  vite.config.ts  tsconfig.json  metadata.json
 ```
 
 ## Configuration
